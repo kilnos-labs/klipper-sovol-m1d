@@ -28,7 +28,9 @@ struct pwm_move {
 static uint_fast8_t
 pwm_end_event(struct timer *timer)
 {
-    shutdown("Missed scheduling of next hard pwm event");
+    // shutdown("Missed scheduling of next hard pwm event");
+    output("Missed scheduling of next hard pwm event");
+    return SF_DONE;
 }
 
 static uint_fast8_t
@@ -84,6 +86,8 @@ command_queue_pwm_out(uint32_t *args)
 {
     struct pwm_out_s *p = oid_lookup(args[0], command_config_pwm_out);
     struct pwm_move *m = move_alloc();
+    if (m == NULL)
+        return;
     m->waketime = args[1];
     m->value = args[2];
 

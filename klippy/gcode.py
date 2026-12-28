@@ -222,8 +222,10 @@ class GCodeDispatch:
             try:
                 handler(gcmd)
             except self.error as e:
-                self._respond_error(str(e))
-                self.printer.send_event("gcode:command_error")
+                if not getattr(e, '_already_reported', False):
+                    self._respond_error(str(e))
+                    self.printer.send_event("gcode:command_error")
+                    e._already_reported = True
                 if not need_ack:
                     raise
             except:

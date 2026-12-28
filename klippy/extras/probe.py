@@ -13,6 +13,28 @@ consider reducing the Z axis minimum position so the probe
 can travel further (the Z minimum position can be negative).
 """
 
+EDDY_RETRYABLE_ERRORS = (
+    "Unable to obtain probe_eddy_current sensor readings",
+    "Eddy current sensor error",
+    "probe_eddy_current sensor not in valid range",
+    "probe_eddy_current sensor outage",
+    "LDC1612 I2C bus busy or timeout error",
+    "LDC1612 I2C bus error",
+    "Invalid ldc1612 id",
+)
+
+def is_retryable_eddy_error(error):
+    reason = str(error)
+    return any(message in reason for message in EDDY_RETRYABLE_ERRORS)
+
+def reinitialize_eddy_probe(printer):
+    pprobe = printer.lookup_object('probe', None)
+    reinitialize = getattr(pprobe, 'reinitialize_sensor', None)
+    if reinitialize is None:
+        return False
+    reinitialize()
+    return True
+
 # Calculate the average Z from a set of positions
 def calc_probe_z_average(positions, method='average'):
     if method != 'median':
@@ -214,6 +236,8 @@ class HomingViaProbeHelper:
                                             self._handle_home_rails_begin)
         self.printer.register_event_handler("homing:home_rails_end",
                                             self._handle_home_rails_end)
+        self.printer.register_event_handler("homing:home_retry",
+                                            self._handle_home_retry)
         self.printer.register_event_handler("gcode:command_error",
                                             self._handle_command_error)
     def _handle_homing_move_begin(self, hmove):
@@ -232,13 +256,22 @@ class HomingViaProbeHelper:
         if self.multi_probe_pending and self.mcu_probe in endstops:
             self.multi_probe_pending = False
             self.mcu_probe.multi_probe_end()
+    def _handle_home_retry(self):
+        if self.multi_probe_pending:
+            self._end_pending_multi_probe()
+        prepare_retry = getattr(
+            self.mcu_probe, 'prepare_homing_retry', None)
+        if prepare_retry is not None:
+            prepare_retry()
+    def _end_pending_multi_probe(self):
+        self.multi_probe_pending = False
+        try:
+            self.mcu_probe.multi_probe_end()
+        except:
+            logging.exception("Homing multi-probe end")
     def _handle_command_error(self):
         if self.multi_probe_pending:
-            self.multi_probe_pending = False
-            try:
-                self.mcu_probe.multi_probe_end()
-            except:
-                logging.exception("Homing multi-probe end")
+            self._end_pending_multi_probe()
     def setup_pin(self, pin_type, pin_params):
         if pin_type != 'endstop' or pin_params['pin'] != 'z_virtual_endstop':
             raise pins.error("Probe virtual endstop only useful as endstop pin")
@@ -325,6 +358,15 @@ class ProbeSessionHelper:
         # Session state
         self.hw_probe_session = None
         self.results = []
+        # Infer Z position to move to during a probe
+        if config.has_section('stepper_z'):
+            zconfig = config.getsection('stepper_z')
+            self.z_position = zconfig.getfloat('position_min', 0.,
+                                               note_valid=False)
+        else:
+            pconfig = config.getsection('printer')
+            self.z_position = pconfig.getfloat('minimum_z_position', 0.,
+                                               note_valid=False)
         # Register event handlers
         self.printer.register_event_handler("gcode:command_error",
                                             self._handle_command_error)
@@ -350,14 +392,18 @@ class ProbeSessionHelper:
         self.results = []
         self.hw_probe_session = None
         hw_probe_session.end_probe_session()
-    def _probe(self, gcmd):
+    def _probe(self, speed, non_contact_probe=True):
         toolhead = self.printer.lookup_object('toolhead')
         curtime = self.printer.get_reactor().monotonic()
         if 'z' not in toolhead.get_status(curtime)['homed_axes']:
             raise self.printer.command_error("Must home before probe")
+        pos = toolhead.get_position()
+        pos[2] = self.z_position
         try:
-            self.hw_probe_session.run_probe(gcmd)
-            epos = self.hw_probe_session.pull_probed_results()[0]
+            if non_contact_probe == True:
+                epos = self.hw_probe_session.probing_move(pos, speed)
+            else:
+                epos = self.hw_probe_session.contact_probing_move(pos, speed)
         except self.printer.command_error as e:
             reason = str(e)
             if "Timeout during endstop homing" in reason:
@@ -373,6 +419,7 @@ class ProbeSessionHelper:
     def run_probe(self, gcmd):
         if self.hw_probe_session is None:
             self._probe_state_error()
+        non_contact_probe = gcmd.get('NON_CONTACT_PROBE', default=True)
         params = self.param_helper.get_probe_params(gcmd)
         toolhead = self.printer.lookup_object('toolhead')
         probexy = toolhead.get_position()[:2]
@@ -381,7 +428,7 @@ class ProbeSessionHelper:
         sample_count = params['samples']
         while len(positions) < sample_count:
             # Probe position
-            pos = self._probe(gcmd)
+            pos = self._probe(params['probe_speed'], non_contact_probe)
             positions.append(pos)
             # Check samples tolerance
             z_positions = [p[2] for p in positions]
@@ -494,20 +541,22 @@ class ProbePointsHelper:
             raise gcmd.error("horizontal_move_z can't be less than"
                              " probe's z_offset")
         probe_session = probe.start_probe_session(gcmd)
-        probe_num = 0
-        while 1:
-            self._raise_tool(not probe_num)
-            if probe_num >= len(self.probe_points):
-                results = probe_session.pull_probed_results()
-                done = self._invoke_callback(results)
-                if done:
-                    break
-                # Caller wants a "retry" - restart probing
-                probe_num = 0
-            self._move_next(probe_num)
-            probe_session.run_probe(gcmd)
-            probe_num += 1
-        probe_session.end_probe_session()
+        try:
+            probe_num = 0
+            while 1:
+                self._raise_tool(not probe_num)
+                if probe_num >= len(self.probe_points):
+                    results = probe_session.pull_probed_results()
+                    done = self._invoke_callback(results)
+                    if done:
+                        break
+                    # Caller wants a "retry" - restart probing
+                    probe_num = 0
+                self._move_next(probe_num)
+                probe_session.run_probe(gcmd)
+                probe_num += 1
+        finally:
+            probe_session.end_probe_session()
     def _manual_probe_start(self):
         self._raise_tool(not self.manual_results)
         if len(self.manual_results) >= len(self.probe_points):
@@ -586,6 +635,9 @@ class ProbeEndstopWrapper:
             return
         self._raise_probe()
         self.multi = 'OFF'
+    def probing_move(self, pos, speed):
+        phoming = self.printer.lookup_object('homing')
+        return phoming.probing_move(self, pos, speed)
     def probe_prepare(self, hmove):
         if self.multi == 'OFF' or self.multi == 'FIRST':
             self._lower_probe()

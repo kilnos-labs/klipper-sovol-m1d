@@ -66,14 +66,22 @@ class RunoutHelper:
         self.filament_present = is_filament_present
 
         if eventtime < self.min_event_systime or not self.sensor_enabled:
-            # do not process during the initialization time, duplicates,
-            # during the event delay time, while an event is running, or
-            # when the sensor is disabled
             return
         # Determine "printing" status
         now = self.reactor.monotonic()
-        idle_timeout = self.printer.lookup_object("idle_timeout")
-        is_printing = idle_timeout.get_status(now)["state"] == "Printing"
+        try:
+            print_stats = self.printer.lookup_object('print_stats', None)
+            if print_stats is not None:
+                ps_status = print_stats.get_status(now)
+                is_printing = ps_status.get('state', '') == 'printing'
+                if is_printing and not ps_status.get('filename', ''):
+                    is_printing = False
+            else:
+                idle_timeout = self.printer.lookup_object("idle_timeout")
+                is_printing = idle_timeout.get_status(now)["state"] == "printing"
+        except Exception:
+            idle_timeout = self.printer.lookup_object("idle_timeout")
+            is_printing = idle_timeout.get_status(now)["state"] == "printing"
         # Perform filament action associated with status change (if any)
         if is_filament_present:
             if not is_printing and self.insert_gcode is not None:

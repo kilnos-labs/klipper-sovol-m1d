@@ -125,12 +125,18 @@ class DualCarriages:
             kin.home_axis(homing_state, axis, dc.rail)
         # Restore the original rails ordering
         self.activate_dc_mode(dcs[0], PRIMARY)
+    def get_print_mode(self):
+        for dc in self.dc_rails.values():
+            if dc.mode in (COPY, MIRROR):
+                return dc.mode
+        return PRIMARY
     def get_status(self, eventtime=None):
         status = {'carriages' : {dc.get_name() : dc.mode
                                  for dc in self.dc_rails.values()}}
         if len(self.dc_rails) == 2:
             status.update({('carriage_%d' % (i,)) : dc.mode
                            for i, dc in enumerate(self.dc_rails.values())})
+        status['mode'] = self.get_print_mode()
         return status
     def get_kin_range(self, toolhead, mode, axis):
         pos = toolhead.get_position()

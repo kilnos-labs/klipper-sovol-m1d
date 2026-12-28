@@ -27,6 +27,8 @@ class QuadGantryLevel:
         self.printer = config.get_printer()
         self.retry_helper = z_tilt.RetryHelper(config,
             "Possibly Z motor numbering is wrong")
+        self.eddy_retries = config.getint(
+            "eddy_retries", 1, minval=0, maxval=3)
         self.max_adjust = config.getfloat("max_adjust", 4, above=0)
         self.horizontal_move_z = config.getfloat("horizontal_move_z", 5.0)
         self.probe_helper = probe.ProbePointsHelper(config, self.probe_finalize)
@@ -49,8 +51,29 @@ class QuadGantryLevel:
         "Conform a moving, twistable gantry to the shape of a stationary bed")
     def cmd_QUAD_GANTRY_LEVEL(self, gcmd):
         self.z_status.reset()
-        self.retry_helper.start(gcmd)
-        self.probe_helper.start_probe(gcmd)
+        eddy_retries = gcmd.get_int(
+            'EDDY_RETRIES', self.eddy_retries, minval=0, maxval=3)
+        for attempt in range(eddy_retries + 1):
+            # Mechanical tolerance retries are local to each complete eddy
+            # attempt and must not inherit partial state from a failed scan.
+            self.retry_helper.start(gcmd)
+            try:
+                self.probe_helper.start_probe(gcmd)
+                return
+            except self.printer.command_error as e:
+                can_retry = (
+                    attempt < eddy_retries
+                    and not self.printer.is_shutdown()
+                    and probe.is_retryable_eddy_error(e))
+                if not can_retry or not probe.reinitialize_eddy_probe(
+                        self.printer):
+                    raise
+                logging.warning(
+                    "Transient eddy error during quad gantry leveling; "
+                    "restarting complete probe sequence: %s", e)
+                gcmd.respond_info(
+                    "Eddy probe failed during quad gantry leveling (%s). "
+                    "Restarting complete probe sequence..." % (e,))
     def probe_finalize(self, offsets, positions):
         # Mirror our perspective so the adjustments make sense
         # from the perspective of the gantry

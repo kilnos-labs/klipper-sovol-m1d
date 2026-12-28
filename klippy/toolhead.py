@@ -114,6 +114,7 @@ class Move:
         self.decel_t = decel_d / ((end_v + cruise_v) * 0.5)
 
 LOOKAHEAD_FLUSH_TIME = 0.150
+PRIME_LOOKAHEAD_FLUSH_TIME = 1.000
 
 # Class to track a list of pending move requests and to facilitate
 # "look-ahead" across moves to reduce acceleration between moves.
@@ -192,8 +193,8 @@ class LookAheadQueue:
         # Check if enough moves have been queued to reach the target flush time.
         return self.junction_flush <= 0.
 
-BUFFER_TIME_HIGH = 1.0
-BUFFER_TIME_START = 0.250
+BUFFER_TIME_HIGH = 3.0
+BUFFER_TIME_START = 0.50
 PRIMING_CMD_TIME = 0.100
 
 # Main code to track events (and their timing) on the printer toolhead
@@ -239,6 +240,8 @@ class ToolHead:
         self.extra_axes = [extruder]
         self.extra_axes_status = {}
         self._build_extra_axes_status()
+        self.extruders_list = []
+        self.flexible_extruders_list = []
         kin_name = config.get('kinematics')
         try:
             mod = importlib.import_module('kinematics.' + kin_name)
@@ -303,7 +306,7 @@ class ToolHead:
         self._process_lookahead()
         self.special_queuing_state = "NeedPrime"
         self.need_check_pause = -1.
-        self.lookahead.set_flush_time(BUFFER_TIME_HIGH)
+        self.lookahead.set_flush_time(PRIME_LOOKAHEAD_FLUSH_TIME)
         self.check_stall_time = 0.
         if is_runout and prev_print_time != self.print_time:
             self.check_stall_time = self.print_time
@@ -438,6 +441,10 @@ class ToolHead:
         self._build_extra_axes_status()
     def get_extruder(self):
         return self.extra_axes[0]
+    def get_extruders_list(self):
+        return self.extruders_list
+    def get_flexible_extruder_list(self):
+        return self.flexible_extruders_list
     def add_extra_axis(self, ea, axis_pos):
         self._flush_lookahead()
         self.extra_axes.append(ea)
@@ -606,7 +613,9 @@ def add_printer_objects(config):
     printer.add_object('toolhead', ToolHead(config))
     ToolHeadCommandHelper(config)
     # Load default extruder objects
-    kinematics.extruder.add_printer_objects(config)
+    toolhead = config.get_printer().lookup_object('toolhead')
+    toolhead.extruders_list, toolhead.flexible_extruders_list = kinematics.extruder.add_printer_objects(config)
+    # kinematics.extruder.add_printer_objects(config)
     # Load some default modules
     modules = ["gcode_move", "homing", "idle_timeout", "statistics",
                "manual_probe", "tuning_tower", "garbage_collection"]

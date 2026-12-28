@@ -246,8 +246,8 @@ class PrinterHoming:
     def __init__(self, config):
         self.printer = config.get_printer()
         # Register g-code commands
-        gcode = self.printer.lookup_object('gcode')
-        gcode.register_command('G28', self.cmd_G28)
+        self.gcode = self.printer.lookup_object('gcode')
+        self.gcode.register_command('G28', self.cmd_G28)
     def manual_home(self, toolhead, endstops, pos, speed,
                     triggered, check_triggered):
         hmove = HomingMove(self.printer, endstops, toolhead)
@@ -259,11 +259,11 @@ class PrinterHoming:
                 raise self.printer.command_error(
                     "Homing failed due to printer shutdown")
             raise
-    def probing_move(self, mcu_probe, pos, speed):
-        endstops = [(mcu_probe, "probe")]
+    def probing_move(self, mcu_probe, pos, speed, non_contact_probe=True):
+        endstops = [(mcu_probe, 'probe')]
         hmove = HomingMove(self.printer, endstops)
         try:
-            epos = hmove.homing_move(pos, speed, probe_pos=True)
+            epos = hmove.homing_move(pos, speed, probe_pos=True, triggered=non_contact_probe)
         except self.printer.command_error:
             if self.printer.is_shutdown():
                 raise self.printer.command_error(
@@ -273,6 +273,25 @@ class PrinterHoming:
             raise self.printer.command_error(
                 "Probe triggered prior to movement")
         return epos
+    def _is_retryable_eddy_error(self, error):
+        reason = str(error)
+        return any(message in reason for message in (
+            "Unable to obtain probe_eddy_current sensor readings",
+            "Eddy current sensor error",
+            "probe_eddy_current sensor not in valid range",
+            "probe_eddy_current sensor outage",
+            "LDC1612 I2C bus busy or timeout error",
+            "LDC1612 I2C bus error",
+        ))
+    def _prepare_eddy_homing_retry(self):
+        # The failed homing move may have rebased Z to an arbitrary homing
+        # coordinate.  Rebase it to zero, then make a known physical 10mm
+        # upward move before starting a fresh Z-only homing operation.
+        toolhead = self.printer.lookup_object('toolhead')
+        pos = toolhead.get_position()
+        pos[2] = 0.
+        toolhead.set_position(pos, homing_axes='z')
+        toolhead.manual_move([None, None, 10.], 5.)
     def cmd_G28(self, gcmd):
         # Move to origin
         axes = []
@@ -281,17 +300,35 @@ class PrinterHoming:
                 axes.append(pos)
         if not axes:
             axes = [0, 1, 2]
-        homing_state = Homing(self.printer)
-        homing_state.set_axes(axes)
         kin = self.printer.lookup_object('toolhead').get_kinematics()
-        try:
-            kin.home(homing_state)
-        except self.printer.command_error:
-            if self.printer.is_shutdown():
-                raise self.printer.command_error(
-                    "Homing failed due to printer shutdown")
-            self.printer.lookup_object('stepper_enable').motor_off()
-            raise
+        for attempt in range(2):
+            homing_state = Homing(self.printer)
+            # A retry is needed only for the failed eddy-based Z home.  Do not
+            # repeat already successful X/Y homing from a full G28 command.
+            homing_state.set_axes(axes if attempt == 0 else [2])
+            try:
+                kin.home(homing_state)
+                return
+            except self.printer.command_error as e:
+                if self.printer.is_shutdown():
+                    raise self.printer.command_error(
+                        "Homing failed due to printer shutdown")
+                can_retry = (attempt == 0 and 2 in axes
+                             and self._is_retryable_eddy_error(e))
+                if can_retry:
+                    # End the interrupted probe's gather session before the
+                    # retry starts a new homing:home_rails_begin sequence.
+                    self.printer.send_event("homing:home_retry")
+                    logging.warning(
+                        "Transient eddy error during Z homing; retrying: %s",
+                        e)
+                    self.gcode.respond_info(
+                        "Eddy probe failed during Z homing (%s). "
+                        "Retrying once..." % (e,))
+                    self._prepare_eddy_homing_retry()
+                    continue
+                self.printer.lookup_object('stepper_enable').motor_off()
+                raise
 
 def load_config(config):
     return PrinterHoming(config)

@@ -264,14 +264,19 @@ class ResonanceTester:
         self.move_speed = config.getfloat('move_speed', 50., above=0.)
         self.generator = SweepingVibrationsTestGenerator(config)
         self.executor = ResonanceTestExecutor(config)
-        if not config.get('accel_chip_x', None):
-            accel_chip_names = [
-                    ('xy', config.get('accel_chip').strip()),
-                    ('z', config.get('accel_chip_z', '').strip())]
+        accel_chip_x = config.get('accel_chip_x', None)
+        if accel_chip_x is None:
+            accel_chip = config.get('accel_chip', None)
+            if accel_chip:
+                accel_chip_names = [
+                        ('xy', accel_chip.strip()),
+                        ('z', config.get('accel_chip_z', '').strip())]
+            else:
+                accel_chip_names = []
         else:
             accel_chip_names = [
-                    ('x', config.get('accel_chip_x').strip()),
-                    ('y', config.get('accel_chip_y').strip()),
+                    ('x', accel_chip_x.strip()),
+                    ('y', config.get('accel_chip_y', '').strip()),
                     ('z', config.get('accel_chip_z', '').strip())]
         get_chip_name = lambda t: t[1]
         # Group chips by their axes
@@ -309,6 +314,8 @@ class ResonanceTester:
 
     def _run_test(self, gcmd, axes, helper, name_suffix, raw_name_suffix=None,
                   accel_chips=None, test_point=None):
+        from . import tmc
+        tmc.TMCErrorCheck.resonance_testing = True
         toolhead = self.printer.lookup_object('toolhead')
         calibration_data = {axis: None for axis in axes}
 
@@ -381,7 +388,8 @@ class ResonanceTester:
     def _parse_chips(self, accel_chips):
         parsed_chips = []
         for chip_name in accel_chips.split(','):
-            chip = self.printer.lookup_object(chip_name.strip(), None)
+            chip_name = chip_name.strip()
+            chip = self.printer.lookup_object(chip_name, None)
             if chip is None:
                 raise self.printer.command_error("Name '%s' is not valid for"
                                                  " CHIPS parameter" % chip_name)
@@ -392,12 +400,43 @@ class ResonanceTester:
         return parsed_chips
     def _get_max_calibration_freq(self):
         return 1.5 * self.generator.get_max_freq()
+    def _select_tool_for_test(self, gcmd, tool_param):
+        """Select tool for resonance testing. Returns (original_tool_id, target_tool_id)"""
+        if tool_param is None:
+            return None, None
+
+        # Parse tool parameter (can be "T0", "T1", "0", "1", etc.)
+        tool_str = tool_param.strip()
+        if tool_str.upper().startswith('T'):
+            tool_str = tool_str[1:]
+        try:
+            target_tool_id = int(tool_str)
+        except ValueError:
+            raise gcmd.error("Invalid TOOL parameter: %s" % tool_param)
+
+        # Get current tool
+        toolchanger = self.printer.lookup_object('toolchanger', None)
+        original_tool_id = None
+        if toolchanger is not None:
+            active_tool = toolchanger.get_selected_tool()
+            if active_tool is not None:
+                original_tool_id = getattr(active_tool, 'tool_number', None)
+
+        # Switch to target tool if needed
+        if target_tool_id != original_tool_id:
+            gcmd.respond_info("Switching to T%d for resonance test..." % target_tool_id)
+            self.gcode.run_script_from_command("SELECT_TOOL T=%d" % target_tool_id)
+            toolhead = self.printer.lookup_object('toolhead')
+            toolhead.wait_moves()
+
+        return original_tool_id, target_tool_id
     cmd_TEST_RESONANCES_help = ("Runs the resonance test for a specified axis")
     def cmd_TEST_RESONANCES(self, gcmd):
         # Parse parameters
         axis = _parse_axis(gcmd, gcmd.get("AXIS").lower())
         chips_str = gcmd.get("CHIPS", None)
         test_point = gcmd.get("POINT", None)
+        tool_param = gcmd.get("TOOL", None)
 
         if test_point:
             test_coords = test_point.split(',')
@@ -408,6 +447,9 @@ class ResonanceTester:
             except ValueError:
                 raise gcmd.error("Invalid POINT parameter, must be 'x,y,z'"
                 " where x, y and z are valid floating point numbers")
+
+        # Select tool if specified
+        original_tool_id, target_tool_id = self._select_tool_for_test(gcmd, tool_param)
 
         accel_chips = self._parse_chips(chips_str) if chips_str else None
 
@@ -431,16 +473,24 @@ class ResonanceTester:
         else:
             helper = None
 
-        data = self._run_test(
-                gcmd, [axis], helper, name_suffix,
-                raw_name_suffix=name_suffix if raw_output else None,
-                accel_chips=accel_chips, test_point=test_point)[axis]
-        if csv_output:
-            csv_name = self.save_calibration_data(
-                    'resonances', name_suffix, helper, axis, data,
-                    point=test_point, max_freq=self._get_max_calibration_freq())
-            gcmd.respond_info(
-                    "Resonances data written to %s file" % (csv_name,))
+        try:
+            data = self._run_test(
+                    gcmd, [axis], helper, name_suffix,
+                    raw_name_suffix=name_suffix if raw_output else None,
+                    accel_chips=accel_chips, test_point=test_point)[axis]
+            if csv_output:
+                csv_name = self.save_calibration_data(
+                        'resonances', name_suffix, helper, axis, data,
+                        point=test_point, max_freq=self._get_max_calibration_freq())
+                gcmd.respond_info(
+                        "Resonances data written to %s file" % (csv_name,))
+        finally:
+            from . import tmc
+            tmc.TMCErrorCheck.resonance_testing = False
+            # Restore original tool if needed
+            if original_tool_id is not None and target_tool_id is not None and original_tool_id != target_tool_id:
+                gcmd.respond_info("Restoring original tool T%d..." % original_tool_id)
+                self.gcode.run_script_from_command("SELECT_TOOL T=%d" % original_tool_id)
     cmd_SHAPER_CALIBRATE_help = (
         "Similar to TEST_RESONANCES but suggest input shaper config")
     def cmd_SHAPER_CALIBRATE(self, gcmd):
@@ -462,46 +512,66 @@ class ResonanceTester:
         if not self.is_valid_name_suffix(name_suffix):
             raise gcmd.error("Invalid NAME parameter")
 
+        # Parse TOOL parameter
+        tool_param = gcmd.get("TOOL", None)
+        original_tool_id, target_tool_id = self._select_tool_for_test(gcmd, tool_param)
+
         input_shaper = self.printer.lookup_object('input_shaper', None)
 
         # Setup shaper calibration
         helper = shaper_calibrate.ShaperCalibrate(self.printer)
 
-        calibration_data = self._run_test(gcmd, calibrate_axes, helper,
-                                          name_suffix, accel_chips=accel_chips)
+        try:
+            calibration_data = self._run_test(gcmd, calibrate_axes, helper,
+                                              name_suffix, accel_chips=accel_chips)
 
-        configfile = self.printer.lookup_object('configfile')
-        for axis in calibrate_axes:
-            axis_name = axis.get_name()
+            configfile = self.printer.lookup_object('configfile')
+            for axis in calibrate_axes:
+                axis_name = axis.get_name()
+                gcmd.respond_info(
+                        "Calculating the best input shaper parameters for %s axis"
+                        % (axis_name,))
+                calibration_data[axis].normalize_to_frequencies()
+                systime = self.printer.get_reactor().monotonic()
+                toolhead = self.printer.lookup_object('toolhead')
+                toolhead_info = toolhead.get_status(systime)
+                scv = toolhead_info['square_corner_velocity']
+                max_freq = self._get_max_calibration_freq()
+                best_shaper, all_shapers = helper.find_best_shaper(
+                        calibration_data[axis], max_smoothing=max_smoothing,
+                        scv=scv, max_freq=max_freq, logger=gcmd.respond_info)
+                gcmd.respond_info(
+                        "Recommended shaper_type_%s = %s, shaper_freq_%s = %.1f Hz"
+                        % (axis_name, best_shaper.name,
+                           axis_name, best_shaper.freq))
+                if input_shaper is not None:
+                    # Apply to the specific tool if TOOL parameter was specified
+                    if target_tool_id is not None:
+                        input_shaper.apply_calibration_result(
+                            target_tool_id, axis_name,
+                            best_shaper.name, best_shaper.freq,
+                            getattr(best_shaper, 'damping_ratio', None))
+                    else:
+                        helper.apply_params(input_shaper, axis_name,
+                                            best_shaper.name, best_shaper.freq)
+                if target_tool_id is None:
+                    helper.save_params(configfile, axis_name,
+                                       best_shaper.name, best_shaper.freq)
+                csv_name = self.save_calibration_data(
+                        'calibration_data', name_suffix, helper, axis,
+                        calibration_data[axis], all_shapers, max_freq=max_freq)
+                gcmd.respond_info(
+                        "Shaper calibration data written to %s file" % (csv_name,))
             gcmd.respond_info(
-                    "Calculating the best input shaper parameters for %s axis"
-                    % (axis_name,))
-            calibration_data[axis].normalize_to_frequencies()
-            systime = self.printer.get_reactor().monotonic()
-            toolhead = self.printer.lookup_object('toolhead')
-            toolhead_info = toolhead.get_status(systime)
-            scv = toolhead_info['square_corner_velocity']
-            max_freq = self._get_max_calibration_freq()
-            best_shaper, all_shapers = helper.find_best_shaper(
-                    calibration_data[axis], max_smoothing=max_smoothing,
-                    scv=scv, max_freq=max_freq, logger=gcmd.respond_info)
-            gcmd.respond_info(
-                    "Recommended shaper_type_%s = %s, shaper_freq_%s = %.1f Hz"
-                    % (axis_name, best_shaper.name,
-                       axis_name, best_shaper.freq))
-            if input_shaper is not None:
-                helper.apply_params(input_shaper, axis_name,
-                                    best_shaper.name, best_shaper.freq)
-            helper.save_params(configfile, axis_name,
-                               best_shaper.name, best_shaper.freq)
-            csv_name = self.save_calibration_data(
-                    'calibration_data', name_suffix, helper, axis,
-                    calibration_data[axis], all_shapers, max_freq=max_freq)
-            gcmd.respond_info(
-                    "Shaper calibration data written to %s file" % (csv_name,))
-        gcmd.respond_info(
-            "The SAVE_CONFIG command will update the printer config file\n"
-            "with these parameters and restart the printer.")
+                "The SAVE_CONFIG command will update the printer config file\n"
+                "with these parameters and restart the printer.")
+        finally:
+            from . import tmc
+            tmc.TMCErrorCheck.resonance_testing = False
+            # Restore original tool if needed
+            if original_tool_id is not None and target_tool_id is not None and original_tool_id != target_tool_id:
+                gcmd.respond_info("Restoring original tool T%d..." % original_tool_id)
+                self.gcode.run_script_from_command("SELECT_TOOL T=%d" % original_tool_id)
     cmd_MEASURE_AXES_NOISE_help = (
         "Measures noise of all enabled accelerometer chips")
     def cmd_MEASURE_AXES_NOISE(self, gcmd):

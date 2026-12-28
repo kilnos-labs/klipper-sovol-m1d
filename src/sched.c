@@ -81,6 +81,7 @@ insert_timer(struct timer *pos, struct timer *t, uint32_t waketime)
     prev->next = t;
 }
 
+#define MIN_INTERVAL 2
 // Schedule a function call at a supplied time.
 void
 sched_add_timer(struct timer *add)
@@ -88,10 +89,33 @@ sched_add_timer(struct timer *add)
     uint32_t waketime = add->waketime;
     irqstatus_t flag = irq_save();
     struct timer *tl = SchedStatus.timer_list;
+
+#ifdef MIN_INTERVAL
+    uint32_t origin_waketime = waketime;
+    if(timer_is_before(waketime, timer_read_time() + MIN_INTERVAL))
+    {
+        waketime = timer_read_time() + MIN_INTERVAL;
+        add->waketime = waketime;
+    }
+    waketime = add -> waketime;
+#endif
+
     if (unlikely(timer_is_before(waketime, tl->waketime))) {
         // This timer is before all other scheduled timers
+    #ifndef MIN_INTERVAL
         if (timer_is_before(waketime, timer_read_time()))
             try_shutdown("Timer too close");
+    #else
+        // Log only but not shutdown when the original waketime was in the past, and only once per second
+        if (timer_is_before(origin_waketime, timer_read_time())) {
+            static uint32_t last_log_time = 0;
+            if (timer_read_time() - last_log_time > timer_from_us(1000000)) {
+                output("Timer too close, orig=%u waketime=%u tl->waketime=%u",
+                       origin_waketime, waketime, tl->waketime);
+                last_log_time = timer_read_time();
+            }
+        }
+    #endif
         if (tl == &deleted_timer)
             add->next = deleted_timer.next;
         else

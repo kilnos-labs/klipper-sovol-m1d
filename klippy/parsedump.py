@@ -8,9 +8,8 @@ import os, sys, logging
 import msgproto
 
 def read_dictionary(filename):
-    dfile = open(filename, 'rb')
-    dictionary = dfile.read()
-    dfile.close()
+    with open(filename, 'rb') as dfile:
+        dictionary = dfile.read()
     return dictionary
 
 def main():
@@ -21,25 +20,24 @@ def main():
     mp = msgproto.MessageParser()
     mp.process_identify(dictionary, decompress=False)
 
-    f = open(data_filename, 'rb')
-    fd = f.fileno()
-    data = bytearray()
-    while 1:
-        newdata = os.read(fd, 4096)
-        if not newdata:
-            break
-        data += bytearray(newdata)
-        while 1:
-            l = mp.check_packet(data)
-            if l == 0:
+    with open(data_filename, 'rb') as f:
+        data = bytearray()
+        while True:
+            newdata = f.read(4096)
+            if not newdata:
                 break
-            if l < 0:
-                logging.error("Invalid data")
-                data = data[-l:]
-                continue
-            msgs = mp.dump(data[:l])
-            sys.stdout.write('\n'.join(msgs[1:]) + '\n')
-            data = data[l:]
+            data += bytearray(newdata)
+            while True:
+                l = mp.check_packet(data)
+                if l == 0:
+                    break
+                if l < 0:
+                    logging.error("Invalid data")
+                    data = data[-l:]
+                    continue
+                msgs = mp.dump(data[:l])
+                sys.stdout.write('\n'.join(msgs[1:]) + '\n')
+                data = data[l:]
 
 if __name__ == '__main__':
     main()

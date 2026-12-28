@@ -87,6 +87,8 @@ class FieldHelper:
 ######################################################################
 
 class TMCErrorCheck:
+    resonance_testing = False
+
     def __init__(self, config, mcu_tmc):
         self.printer = config.get_printer()
         name_parts = config.get_name().split()
@@ -185,13 +187,15 @@ class TMCErrorCheck:
         except self.printer.command_error as e:
             self.printer.invoke_shutdown(str(e))
             return self.printer.get_reactor().NEVER
+        if TMCErrorCheck.resonance_testing:
+            return eventtime + 2000.
         return eventtime + 1.
     def stop_checks(self):
         if self.check_timer is None:
             return
         self.printer.get_reactor().unregister_timer(self.check_timer)
         self.check_timer = None
-    def start_checks(self):
+    def start_checks(self, interval=1.):
         if self.check_timer is not None:
             self.stop_checks()
         cleared_flags = 0
@@ -202,7 +206,7 @@ class TMCErrorCheck:
         reactor = self.printer.get_reactor()
         curtime = reactor.monotonic()
         self.check_timer = reactor.register_timer(self._do_periodic_check,
-                                                  curtime + 1.)
+                                                  curtime + interval)
         if cleared_flags:
             reset_mask = self.fields.all_fields["GSTAT"]["reset"]
             if cleared_flags & reset_mask:
@@ -398,11 +402,11 @@ class TMCCommandHelper:
             ch.set_current(run_current, hold_current, print_time)
             prev_cur, prev_hold_cur, req_hold_cur, max_cur = ch.get_current()
         # Report values
-        if prev_hold_cur is None:
-            gcmd.respond_info("Run Current: %0.2fA" % (prev_cur,))
-        else:
-            gcmd.respond_info("Run Current: %0.2fA Hold Current: %0.2fA"
-                              % (prev_cur, prev_hold_cur))
+        #if prev_hold_cur is None:
+        #    gcmd.respond_info("Run Current: %0.2fA" % (prev_cur,))
+        #else:
+        #    gcmd.respond_info("Run Current: %0.2fA Hold Current: %0.2fA"
+        #                      % (prev_cur, prev_hold_cur))
     # Stepper phase tracking
     def _get_phases(self):
         return (256 >> self.fields.get_field("mres")) * 4

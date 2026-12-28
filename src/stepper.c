@@ -260,6 +260,8 @@ command_queue_step(uint32_t *args)
 {
     struct stepper *s = stepper_oid_lookup(args[0]);
     struct stepper_move *m = move_alloc();
+    if (m == NULL)
+        return;
     m->interval = args[1];
     m->count = args[2];
     if (!m->count)

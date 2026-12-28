@@ -95,13 +95,35 @@ class CartKinematics:
                 self.home_axis(homing_state, axis, self.rails[axis])
     def _check_endstops(self, move):
         end_pos = move.end_pos
+        axis_names = ['X', 'Y', 'Z']
+        dc_axis = self.dual_carriage_axis if self.dual_carriage_axis is not None else -1
+        active_carriage = "extruder"
+        if self.dc_module is not None:
+            try:
+                toolhead_obj = self.printer.lookup_object('toolhead')
+                kin = toolhead_obj.get_kinematics()
+                if dc_axis == 0:
+                    dcs = [dc for dc in self.dc_module.dc_rails.values() if dc.axis == dc_axis]
+                    if len(dcs) >= 2:
+                        if dcs[1].is_active():
+                            active_carriage = "flexible_extruder"
+                        else:
+                            active_carriage = "extruder"
+            except:
+                pass
         for i in (0, 1, 2):
             if (move.axes_d[i]
                 and (end_pos[i] < self.limits[i][0]
                      or end_pos[i] > self.limits[i][1])):
-                if self.limits[i][0] > self.limits[i][1]:
-                    raise move.move_error("Must home axis first")
-                raise move.move_error()
+                axis_name = axis_names[i]
+                limit_min = self.limits[i][0]
+                limit_max = self.limits[i][1]
+                if i == dc_axis and self.dc_module is not None:
+                    axis_name += f" [{active_carriage}]"
+                if limit_min > limit_max:
+                    raise move.move_error(f"{axis_name} axis must home first")
+                raise move.move_error(
+                    f"{axis_name} out of range: {end_pos[i]:.3f} (limits: {limit_min:.3f} to {limit_max:.3f})")
     def check_move(self, move):
         limits = self.limits
         xpos, ypos = move.end_pos[:2]

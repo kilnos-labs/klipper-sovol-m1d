@@ -827,6 +827,13 @@ serialqueue_free(struct serialqueue *sq)
     }
     pthread_mutex_unlock(&sq->transmit_requests.lock);
     pthread_mutex_unlock(&sq->lock);
+    close(sq->transmit_requests.pipe_fds[0]);
+    close(sq->transmit_requests.pipe_fds[1]);
+    pthread_mutex_destroy(&sq->lock);
+    pthread_mutex_destroy(&sq->receiver.lock);
+    pthread_cond_destroy(&sq->receiver.cond);
+    pthread_mutex_destroy(&sq->transmit_requests.lock);
+    pthread_mutex_destroy(&sq->fast_reader_dispatch_lock);
     pollreactor_free(sq->pr);
     free(sq);
 }

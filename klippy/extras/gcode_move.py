@@ -242,11 +242,27 @@ class GCodeMove:
         state = self.saved_states.get(state_name)
         if state is None:
             raise gcmd.error("Unknown g-code state: %s" % (state_name,))
+        preserve_offset_axes = gcmd.get(
+            'PRESERVE_GCODE_OFFSET', '').upper()
+        if any(axis not in 'XYZ' for axis in preserve_offset_axes):
+            raise gcmd.error(
+                "PRESERVE_GCODE_OFFSET must contain only X, Y and/or Z")
+        restore_base_position = list(state['base_position'])
+        restore_last_position = list(state['last_position'])
+        restore_homing_position = list(state['homing_position'])
+        for axis in preserve_offset_axes:
+            axis_index = 'XYZ'.index(axis)
+            offset_delta = (self.homing_position[axis_index]
+                            - restore_homing_position[axis_index])
+            restore_base_position[axis_index] += offset_delta
+            restore_last_position[axis_index] += offset_delta
+            restore_homing_position[axis_index] = self.homing_position[
+                axis_index]
         # Restore state
         self.absolute_coord = state['absolute_coord']
         self.absolute_extrude = state['absolute_extrude']
-        self.base_position[:4] = state['base_position'][:4]
-        self.homing_position = list(state['homing_position'])
+        self.base_position[:4] = restore_base_position[:4]
+        self.homing_position = restore_homing_position
         self.speed = state['speed']
         self.speed_factor = state['speed_factor']
         self.extrude_factor = state['extrude_factor']
@@ -256,7 +272,7 @@ class GCodeMove:
         # Move the toolhead back if requested
         if gcmd.get_int('MOVE', 0):
             speed = gcmd.get_float('MOVE_SPEED', self.speed, above=0.)
-            self.last_position[:3] = state['last_position'][:3]
+            self.last_position[:3] = restore_last_position[:3]
             self.move_with_transform(self.last_position, speed)
     cmd_GET_POSITION_help = (
         "Return information on the current location of the toolhead")

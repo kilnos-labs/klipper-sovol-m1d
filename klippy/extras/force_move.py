@@ -49,7 +49,13 @@ class ForceMove:
                                    self.cmd_SET_KINEMATIC_POSITION,
                                    desc=self.cmd_SET_KINEMATIC_POSITION_help)
     def register_stepper(self, config, mcu_stepper):
-        self.steppers[mcu_stepper.get_name()] = mcu_stepper
+        full_name = mcu_stepper.get_name()
+        self.steppers[full_name] = mcu_stepper
+        section = config.get_name()
+        if ' ' in section:
+            short_name = section.split()[-1]
+            if short_name not in self.steppers:
+                self.steppers[short_name] = mcu_stepper
     def lookup_stepper(self, name):
         if name not in self.steppers:
             raise self.printer.config_error("Unknown stepper %s" % (name,))

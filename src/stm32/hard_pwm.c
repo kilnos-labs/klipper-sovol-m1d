@@ -84,6 +84,14 @@ static const struct gpio_pwm_info pwm_regs[] = {
     {TIM15, GPIO('F', 10), 2, GPIO_FUNCTION(0)}
   #endif
 #elif CONFIG_MACH_STM32F1
+    {TIM1, GPIO('A', 8),  1, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('A', 9),  2, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('A', 10), 3, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('A', 11), 4, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 9),  1, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 11), 2, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 13), 3, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 14), 4, GPIO_FUNCTION(1)},
     {TIM2, GPIO('A', 0),  1, GPIO_FUNCTION(2)},
     {TIM2, GPIO('A', 1),  2, GPIO_FUNCTION(2)},
     {TIM2, GPIO('A', 2),  3, GPIO_FUNCTION(2)},
@@ -382,10 +390,22 @@ gpio_pwm_setup(uint8_t pin, uint32_t cycle_time, uint32_t val)
         default:
             shutdown("Invalid PWM channel");
     }
-    // Enable PWM output
+//     // Enable PWM output
+//     p->timer->CR1 |= TIM_CR1_CEN;
+// #if CONFIG_MACH_STM32H7 || CONFIG_MACH_STM32G0
+//     p->timer->BDTR |= TIM_BDTR_MOE;
+// #endif
+
+    // Enable PWM output(Only the GD32F303 is needed)
     p->timer->CR1 |= TIM_CR1_CEN;
+    if (p->timer == TIM1) {
+        // Advanced timers gate channel outputs behind MOE.
+        p->timer->BDTR |= TIM_BDTR_MOE;
+    }
 #if CONFIG_MACH_STM32H7 || CONFIG_MACH_STM32G0
-    p->timer->BDTR |= TIM_BDTR_MOE;
+    else {
+        p->timer->BDTR |= TIM_BDTR_MOE;
+    }
 #endif
     return channel;
 }

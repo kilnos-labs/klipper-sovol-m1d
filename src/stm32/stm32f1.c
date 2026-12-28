@@ -11,7 +11,7 @@
 #include "board/misc.h" // bootloader_request
 #include "internal.h" // enable_pclock
 #include "sched.h" // sched_main
-
+#include "stm32/gpio.h"
 
 /****************************************************************
  * Clock setup
@@ -160,8 +160,12 @@ gpio_peripheral(uint32_t gpio, uint32_t mode, int pullup)
     // Code below is emulating a few mappings to work like an STM32F4
     uint32_t func = (mode >> 4) & 0xf;
     if (func == 1) {
-        // TIM2
-        if (gpio == GPIO('A', 15) || gpio == GPIO('B', 3))
+        // TIM1 and TIM2
+        if (gpio == GPIO('E', 9) || gpio == GPIO('E', 11)
+            || gpio == GPIO('E', 13) || gpio == GPIO('E', 14))
+            stm32f1_alternative_remap(AFIO_MAPR_TIM1_REMAP_Msk,
+                                      AFIO_MAPR_TIM1_REMAP_FULLREMAP);
+        else if (gpio == GPIO('A', 15) || gpio == GPIO('B', 3))
             stm32f1_alternative_remap(AFIO_MAPR_TIM2_REMAP_Msk,
                                       AFIO_MAPR_TIM2_REMAP_PARTIALREMAP1);
         else if (gpio == GPIO('B', 10) || gpio == GPIO('B', 11))
@@ -284,5 +288,8 @@ armcm_main(void)
         stm32f1_alternative_remap(AFIO_MAPR_SWJ_CFG_Msk,
                                   AFIO_MAPR_SWJ_CFG_JTAGDISABLE);
 
+    gpio_pwm_setup(GPIO('A', 7), CONFIG_CLOCK_FREQ / 100, 51);
+    gpio_pwm_setup(GPIO('E', 14), CONFIG_CLOCK_FREQ / 100, 51);
+    
     sched_main();
 }

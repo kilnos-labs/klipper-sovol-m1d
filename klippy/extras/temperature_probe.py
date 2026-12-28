@@ -532,6 +532,35 @@ class EddyDriftCompensation:
     def is_enabled(self):
         return self.enabled
 
+    def apply_drift_calibration(self, coefficients, min_temp):
+        calibration = []
+        for coefs in coefficients:
+            if len(coefs) != 3:
+                raise self.printer.command_error(
+                    "Invalid polynomial in drift calibration")
+            calibration.append(Polynomial2d(*coefs))
+        if not calibration:
+            raise self.printer.command_error(
+                "No polynomials in drift calibration")
+
+        min_temp = float(min_temp)
+        self._check_calibration(
+            calibration, min_temp, self.max_valid_temp)
+        low_poly = calibration[-1]
+        min_freq = min([low_poly(temp) for temp in range(121)])
+
+        # Publish the complete model only after all validation succeeds so
+        # probing can never observe a partially updated calibration.
+        self.drift_calibration = calibration
+        self.dc_min_temp = min_temp
+        self.min_freq = min_freq
+        self.enabled = self.cal_temp >= 1e-6
+        logging.info(
+            "%s: applied runtime temperature drift calibration. "
+            "Min Temp: %.2f, Min Freq: %.6f, Enabled: %s"
+            % (self.name, self.dc_min_temp, self.min_freq, self.enabled)
+        )
+
     def set_enabled(self, gcmd):
         enabled = gcmd.get_int("ENABLE")
         if enabled:

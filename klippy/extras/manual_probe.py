@@ -152,6 +152,8 @@ class ManualProbeHelper:
         self.speed = gcmd.get_float("SPEED", 5.)
         self.past_positions = []
         self.last_toolhead_pos = self.last_kinematics_pos = None
+        self.extruder_steppers = []
+        initial_pos = self.toolhead.get_position()    
         # Register commands
         verify_no_manual_probe(printer)
         self.gcode.register_command('ACCEPT', self.cmd_ACCEPT,
@@ -164,30 +166,49 @@ class ManualProbeHelper:
         self.gcode.respond_info(
             "Starting manual Z probe. Use TESTZ to adjust position.\n"
             "Finish with ACCEPT or ABORT command.")
+        # Get start position and fix E axis
         self.start_position = self.toolhead.get_position()
+        # Reset position to ensure E axis remains unchanged
+        self.toolhead.set_position([self.start_position[0], self.start_position[1],
+                                   self.start_position[2], self.start_position[3]])
+        self.toolhead.flush_step_generation()
+        self.gcode.respond_info("Position reset and motion queue cleared")
         self.report_z_status()
+
     def get_kinematics_pos(self):
         toolhead_pos = self.toolhead.get_position()
         if toolhead_pos == self.last_toolhead_pos:
             return self.last_kinematics_pos
         self.toolhead.flush_step_generation()
         kin = self.toolhead.get_kinematics()
-        kin_spos = {s.get_name(): s.get_commanded_position()
-                    for s in kin.get_steppers()}
+        # Only get motion axis steppers, exclude extruder
+        kin_spos = {}
+        for s in kin.get_steppers():
+            s_name = s.get_name()
+            if 'extruder' not in s_name and 'extruder' not in s_name.lower():
+                kin_spos[s_name] = s.get_commanded_position()
         kin_pos = kin.calc_position(kin_spos)
+        # Force preserve original E axis position to prevent modification
+        kin_pos_list = list(kin_pos)
+        kin_pos_list[3] = toolhead_pos[3]
+        kin_pos = tuple(kin_pos_list)
         self.last_toolhead_pos = toolhead_pos
         self.last_kinematics_pos = kin_pos
         return kin_pos
+
     def move_z(self, z_pos):
         curpos = self.toolhead.get_position()
         try:
             z_bob_pos = z_pos + Z_BOB_MINIMUM
             if curpos[2] < z_bob_pos:
-                self.toolhead.manual_move([None, None, z_bob_pos], self.speed)
-            self.toolhead.manual_move([None, None, z_pos], self.speed)
+                self.toolhead.manual_move([curpos[0], curpos[1], z_bob_pos, curpos[3]], self.speed)
+            self.toolhead.manual_move([curpos[0], curpos[1], z_pos, curpos[3]], self.speed)   
+            # Check position after movement
+            new_pos = self.toolhead.get_position()
         except self.printer.command_error as e:
             self.finalize(False)
             raise
+    
     def report_z_status(self, warn_no_change=False, prev_pos=None):
         # Get position
         kin_pos = self.get_kinematics_pos()
@@ -243,6 +264,7 @@ class ManualProbeHelper:
             pp.insert(insert_pos, z_pos)
         # Determine next position to move to
         req = gcmd.get("Z")
+        next_z_pos = z_pos
         if req in ('+', '++'):
             check_z = 9999999999999.9
             if insert_pos < len(self.past_positions) - 1:

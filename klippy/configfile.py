@@ -124,9 +124,17 @@ class ConfigWrapper:
     def get_prefix_sections(self, prefix):
         return [self.getsection(s) for s in self.fileconfig.sections()
                 if s.startswith(prefix)]
+    def get_prefix_sections_filtered(self, prefix):
+        pconfig = self.printer.lookup_object('configfile')
+        return [self.getsection(s) for s in self.fileconfig.sections()
+                if s.startswith(prefix) and not pconfig.is_section_skipped(s)]
     def get_prefix_options(self, prefix):
         return [o for o in self.fileconfig.options(self.section)
                 if o.startswith(prefix)]
+    def get_section_source(self, section=None):
+        if section is None:
+            section = self.section
+        return self.printer.lookup_object('configfile').get_section_source(section)
     def deprecate(self, option, value=None):
         if not self.fileconfig.has_option(self.section, option):
             return
@@ -145,11 +153,12 @@ class ConfigWrapper:
 ######################################################################
 
 class ConfigFileReader:
+    def __init__(self):
+        self.section_sources = {}
     def read_config_file(self, filename):
         try:
-            f = open(filename, 'r')
-            data = f.read()
-            f.close()
+            with open(filename, 'r') as f:
+                data = f.read()
         except:
             msg = "Unable to open config file %s" % (filename,)
             logging.exception(msg)
@@ -168,6 +177,11 @@ class ConfigFileReader:
             pos = line.find('#')
             if pos >= 0:
                 lines[i] = line[:pos]
+            stripped = lines[i].strip()
+            mo = stripped and configparser.RawConfigParser.SECTCRE.match(stripped)
+            header = mo and mo.group('header')
+            if header:
+                self.section_sources[header] = os.path.abspath(filename)
         sbuffer = io.StringIO('\n'.join(lines))
         if sys.version_info.major >= 3:
             fileconfig.read_file(sbuffer, filename)
@@ -251,6 +265,84 @@ class ConfigAutoSave:
         gcode = self.printer.lookup_object('gcode')
         gcode.register_command("SAVE_CONFIG", self.cmd_SAVE_CONFIG,
                                desc=self.cmd_SAVE_CONFIG_help)
+        gcode.register_command("SAVE_CONFIG_NO_RESTART", self.cmd_SAVE_CONFIG_NO_RESTART,
+                               desc="self.cmd_SAVE_CONFIG_NO_RESTART_help")
+    # Options that must always be taken from the autosave block even when the
+    # regular config defines them (the regular lines are commented out on load
+    # so the autosave values keep overriding them).
+    KEEP_AUTOSAVE_OPTIONS = {
+        'stepper_x': ('rotation_distance',),
+        'dual_carriage': ('rotation_distance',),
+        # Main extruder input shaper values written by SHAPER_CALIBRATE.
+        # The '_flexible_extruder' variants and the damping_ratio options are
+        # intentionally not handled here.
+        'input_shaper': ('shaper_type_x', 'shaper_freq_x',
+                         'shaper_type_y', 'shaper_freq_y'),
+    }
+    def _keep_autosave_option(self, section, option):
+        # Preserve runtime-managed X rotation_distance values and input shaper
+        # values from the autosave block so they continue to override the
+        # regular config on startup.
+        section = (section or '').lower().strip()
+        option = (option or '').lower().strip()
+        keep = self.KEEP_AUTOSAVE_OPTIONS.get(section)
+        return keep is not None and option in keep
+    def _comment_out_autosave_fields(self, data, autosave_fileconfig):
+        target_options = {}
+        for section in autosave_fileconfig.sections():
+            options = {o.lower() for o in autosave_fileconfig.options(section)
+                       if self._keep_autosave_option(section, o)}
+            if options:
+                target_options[section.lower()] = options
+        if not target_options:
+            return data
+        lines = data.split('\n')
+        section = None
+        changed = False
+        for lineno, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith('#') or stripped.startswith(';'):
+                continue
+            if stripped.startswith('[') and stripped.endswith(']'):
+                section = stripped[1:-1].strip().lower()
+                continue
+            if section not in target_options:
+                continue
+            pruned_line = self.comment_r.sub('', line).rstrip()
+            if not pruned_line:
+                continue
+            field = self.value_r.sub('', pruned_line).strip().lower()
+            if field in target_options[section]:
+                lines[lineno] = '#' + line
+                changed = True
+        return "\n".join(lines) if changed else data
+    def _strip_duplicates_for_load(self, data, fileconfig):
+        # On startup, preserve selected autosave fields even if they also
+        # exist in the regular config so autosave continues to override them.
+        lines = data.split('\n')
+        section = None
+        is_dup_field = False
+        for lineno, line in enumerate(lines):
+            pruned_line = self.comment_r.sub('', line).rstrip()
+            if not pruned_line:
+                continue
+            if pruned_line[0].isspace():
+                if is_dup_field:
+                    lines[lineno] = '#' + lines[lineno]
+                continue
+            is_dup_field = False
+            if pruned_line[0] == '[':
+                section = pruned_line[1:-1].strip()
+                continue
+            field = self.value_r.sub('', pruned_line)
+            if self._keep_autosave_option(section, field):
+                continue
+            if fileconfig.has_option(section, field):
+                is_dup_field = True
+                lines[lineno] = '#' + lines[lineno]
+        return "\n".join(lines)
     def _find_autosave_data(self, data):
         regular_data = data
         autosave_data = ""
@@ -303,14 +395,33 @@ class ConfigAutoSave:
         cfgrdr = ConfigFileReader()
         data = cfgrdr.read_config_file(filename)
         regular_data, autosave_data = self._find_autosave_data(data)
+        orig_regular_data = regular_data
+        autosave_fileconfig = cfgrdr.build_fileconfig(autosave_data, filename)
+        regular_data = self._comment_out_autosave_fields(
+            regular_data, autosave_fileconfig)
         regular_fileconfig = cfgrdr.build_fileconfig_with_includes(
             regular_data, filename)
-        autosave_data = self._strip_duplicates(autosave_data,
-                                               regular_fileconfig)
+        autosave_data = self._strip_duplicates_for_load(
+            autosave_data, regular_fileconfig)
         self.fileconfig = cfgrdr.build_fileconfig(autosave_data, filename)
         cfgrdr.append_fileconfig(regular_fileconfig,
                                  autosave_data, '*AUTOSAVE*')
-        return regular_fileconfig, self.fileconfig
+        if regular_data != orig_regular_data:
+            datestr = time.strftime("-%Y%m%d_%H%M%S")
+            backup_name = filename + datestr
+            temp_name = filename + "_autosave"
+            if filename.endswith(".cfg"):
+                backup_name = filename[:-4] + datestr + ".cfg"
+                temp_name = filename[:-4] + "_autosave.cfg"
+            try:
+                normalized_data = regular_data + data[len(orig_regular_data):]
+                with open(temp_name, 'w') as f:
+                    f.write(normalized_data)
+                os.rename(filename, backup_name)
+                os.rename(temp_name, filename)
+            except:
+                logging.exception("Unable to normalize config file during startup")
+        return regular_fileconfig, self.fileconfig, dict(cfgrdr.section_sources)
     def get_status(self, eventtime):
         return {'save_config_pending': self.save_config_pending,
                 'save_config_pending_items': self.status_save_pending}
@@ -348,8 +459,15 @@ class ConfigAutoSave:
                     msg = ("SAVE_CONFIG section '%s' option '%s' conflicts "
                            "with included value" % (section, option))
                     raise self.printer.command_error(msg)
+    def _apply_runtime_save_overrides(self):
+        for _name, obj in self.printer.lookup_objects():
+            apply_cb = getattr(obj, 'apply_save_config_overrides', None)
+            if apply_cb is None:
+                continue
+            apply_cb(self)
     cmd_SAVE_CONFIG_help = "Overwrite config file and restart"
     def cmd_SAVE_CONFIG(self, gcmd):
+        self._apply_runtime_save_overrides()
         if not self.fileconfig.sections():
             return
         # Create string containing autosave data
@@ -395,19 +513,87 @@ class ConfigAutoSave:
         logging.info("SAVE_CONFIG to '%s' (backup in '%s')",
                      cfgname, backup_name)
         try:
-            f = open(temp_name, 'w')
-            f.write(data)
-            f.close()
+            with open(temp_name, 'w') as f:
+                f.write(data)
             os.rename(cfgname, backup_name)
             os.rename(temp_name, cfgname)
         except:
             msg = "Unable to write config file during SAVE_CONFIG"
             logging.exception(msg)
             raise gcmd.error(msg)
+        # Try to flush OS buffers to disk (call system sync)
+        try:
+            os.system('sync')
+        except Exception:
+            logging.exception("sync command failed during SAVE_CONFIG")
         # Request a restart
         gcode = self.printer.lookup_object('gcode')
         gcode.request_restart('restart')
 
+    cmd_SAVE_CONFIG_NO_RESTART_help = "Overwrite config file but not restart"
+    def cmd_SAVE_CONFIG_NO_RESTART(self, gcmd):
+        self._apply_runtime_save_overrides()
+        if not self.fileconfig.sections():
+            return
+        # Create string containing autosave data
+        cfgrdr = ConfigFileReader()
+        autosave_data = cfgrdr.build_config_string(self.fileconfig)
+        lines = [('#*# ' + l).strip()
+                 for l in autosave_data.split('\n')]
+        lines.insert(0, "\n" + AUTOSAVE_HEADER.rstrip())
+        lines.append("")
+        autosave_data = '\n'.join(lines)
+        # Read in and validate current config file
+        cfgname = self.printer.get_start_args()['config_file']
+        try:
+            data = cfgrdr.read_config_file(cfgname)
+        except error as e:
+            msg = "Unable to read existing config on SAVE_CONFIG_NO_RESTART"
+            logging.exception(msg)
+            raise gcmd.error(msg)
+        regular_data, old_autosave_data = self._find_autosave_data(data)
+        regular_data = self._strip_duplicates(regular_data, self.fileconfig)
+        data = regular_data.rstrip() + autosave_data
+        new_regular_data, new_autosave_data = self._find_autosave_data(data)
+        if not new_autosave_data:
+            raise gcmd.error(
+                "Existing config autosave is corrupted."
+                " Can't complete SAVE_CONFIG")
+        try:
+            regular_fileconfig = cfgrdr.build_fileconfig_with_includes(
+                new_regular_data, cfgname)
+        except error as e:
+            msg = "Unable to parse existing config on SAVE_CONFIG_NO_RESTART"
+            logging.exception(msg)
+            raise gcmd.error(msg)
+        self._disallow_include_conflicts(regular_fileconfig)
+        # Determine filenames
+        datestr = time.strftime("-%Y%m%d_%H%M%S")
+        backup_name = cfgname + datestr
+        temp_name = cfgname + "_autosave"
+        if cfgname.endswith(".cfg"):
+            backup_name = cfgname[:-4] + datestr + ".cfg"
+            temp_name = cfgname[:-4] + "_autosave.cfg"
+        # Create new config file with temporary name and swap with main config
+        logging.info("SAVE_CONFIG_NO_RESTART to '%s' (backup in '%s')",
+                     cfgname, backup_name)
+        try:
+            with open(temp_name, 'w') as f:
+                f.write(data)
+            os.rename(cfgname, backup_name)
+            os.rename(temp_name, cfgname)
+        except:
+            msg = "Unable to write config file during SAVE_CONFIG_NO_RESTART"
+            logging.exception(msg)
+            raise gcmd.error(msg)
+        # Try to flush OS buffers to disk (call system sync)
+        try:
+            os.system('sync')
+        except Exception:
+            logging.exception("sync command failed during SAVE_CONFIG_NO_RESTART")
+        # Request a restart
+        # gcode = self.printer.lookup_object('gcode')
+        # gcode.request_restart('restart')
 
 ######################################################################
 # Config validation (check for undefined options)
@@ -431,11 +617,14 @@ class ConfigValidate:
         # Don't warn on fields set in autosave segment
         access_tracking = dict(self.access_tracking)
         access_tracking.update(self.autosave_options)
+        pconfig = self.printer.lookup_object('configfile')
         # Note locally used sections
         valid_sections = { s: 1 for s, o in self.printer.lookup_objects() }
         valid_sections.update({ s: 1 for s, o in access_tracking })
         # Validate that there are no undefined parameters in the config file
         for section_name in fileconfig.sections():
+            if pconfig.is_section_skipped(section_name):
+                continue
             section = section_name.lower()
             if section not in valid_sections:
                 raise error("Section '%s' is not a valid config section"
@@ -472,6 +661,8 @@ class PrinterConfig:
         self.deprecate_warnings = []
         self.status_raw_config = {}
         self.status_warnings = []
+        self.section_sources = {}
+        self.skipped_sources = set()
     def get_printer(self):
         return self.printer
     def read_config(self, filename):
@@ -480,9 +671,12 @@ class PrinterConfig:
         fileconfig = cfgrdr.build_fileconfig(data, filename)
         return ConfigWrapper(self.printer, fileconfig, {}, 'printer')
     def read_main_config(self):
-        fileconfig, autosave_fileconfig = self.autosave.load_main_config()
+        fileconfig, autosave_fileconfig, section_sources = (
+            self.autosave.load_main_config())
         access_tracking = self.validate.start_access_tracking(
             autosave_fileconfig)
+        self.section_sources = section_sources
+        self.skipped_sources = set()
         config = ConfigWrapper(self.printer, fileconfig,
                                access_tracking, 'printer')
         self._build_status_config(config)
@@ -495,6 +689,15 @@ class PrinterConfig:
         self.printer.set_rollover_info("config", "\n".join(lines))
     def check_unused_options(self, config):
         self.validate.check_unused(config.fileconfig)
+    def get_section_source(self, section):
+        return self.section_sources.get(section)
+    def is_section_skipped(self, section):
+        source = self.get_section_source(section)
+        return source is not None and source in self.skipped_sources
+    def mark_source_skipped(self, source_filename):
+        if source_filename is None:
+            return
+        self.skipped_sources.add(os.path.abspath(source_filename))
     # Deprecation warnings
     def runtime_warning(self, msg):
         logging.warning(msg)
@@ -520,7 +723,7 @@ class PrinterConfig:
     # Status reporting
     def _build_status_config(self, config):
         self.status_raw_config = {}
-        for section in config.get_prefix_sections(''):
+        for section in config.get_prefix_sections_filtered(''):
             self.status_raw_config[section.get_name()] = section_status = {}
             for option in section.get_prefix_options(''):
                 section_status[option] = section.get(option, note_valid=False)

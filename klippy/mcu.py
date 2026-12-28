@@ -3,7 +3,7 @@
 # Copyright (C) 2016-2025  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import sys, os, zlib, logging, math
+import sys, os, zlib, logging, math, re
 import serialhdl, msgproto, pins, chelper, clocksync
 
 class error(Exception):
@@ -238,7 +238,7 @@ class MCU_trsync:
             s.note_homing_end()
         return params['trigger_reason']
 
-TRSYNC_TIMEOUT = 0.025
+TRSYNC_TIMEOUT = 0.5
 TRSYNC_SINGLE_MCU_TIMEOUT = 0.250
 
 class TriggerDispatch:
@@ -481,6 +481,13 @@ class MCU_pwm:
         self._mcu.add_config_cmd(
             "set_digital_out_pwm_cycle oid=%d cycle_ticks=%d"
             % (self._oid, cycle_ticks))
+        if self._max_duration:
+            # Clear expired safety state before reinitializing software PWM
+            # after a host-only restart.
+            self._mcu.add_config_cmd(
+                "update_digital_out oid=%d value=%d"
+                % (self._oid, self._shutdown_value >= 0.5),
+                on_restart=True)
         self._pwm_max = float(cycle_ticks)
         svalue = int(self._start_value * cycle_ticks + 0.5)
         self._mcu.add_config_cmd(
@@ -685,6 +692,13 @@ class MCUConnectHelper:
         self._serial = serialhdl.SerialReader(self._reactor, mcu_name=name)
         self._baud = 0
         self._canbus_iface = None
+        self._is_optional = config.getboolean('optional', False)
+        if name == 'mcu' and self._is_optional:
+            raise config.error("Main mcu may not be configured as optional")
+        self._is_available = True
+        self._identify_complete = False
+        self._connect_error = None
+        self._config_source = config.get_section_source()
         canbus_uuid = config.get('canbus_uuid', None)
         if canbus_uuid is not None:
             self._serialport = canbus_uuid
@@ -705,6 +719,8 @@ class MCUConnectHelper:
         printer.register_event_handler("klippy:mcu_identify",
                                        self._mcu_identify)
         self._restart_helper = MCURestartHelper(config, self)
+        printer.register_event_handler("klippy:connect",
+                                       self._handle_connect)
         printer.register_event_handler("klippy:shutdown", self._shutdown)
         printer.register_event_handler("klippy:analyze_shutdown",
                                        self._analyze_shutdown)
@@ -718,6 +734,55 @@ class MCUConnectHelper:
         return self._serialport, self._baud
     def get_restart_helper(self):
         return self._restart_helper
+    def is_available(self):
+        return self._is_available
+    def _mark_optional_offline(self, err_msg):
+        self._is_available = False
+        self._identify_complete = True
+        self._connect_error = err_msg
+        logging.info("MCU '%s' optional and offline - skipping source"
+                     " file %s (%s)", self._name,
+                     self._config_source, self._connect_error)
+        self._printer.lookup_object('configfile'
+            ).mark_source_skipped(self._config_source)
+    def _finalize_identify(self):
+        if self._identify_complete:
+            return
+        self._identify_complete = True
+        logging.info(self.log_info())
+        # Setup shutdown handling
+        self._emergency_stop_cmd = self._mcu.lookup_command("emergency_stop")
+        self._mcu.register_response(self._handle_shutdown, 'shutdown')
+        self._mcu.register_response(self._handle_shutdown, 'is_shutdown')
+        self._mcu.register_response(self._handle_starting, 'starting')
+    def _get_optional_status_varname(self):
+        if not self._config_source:
+            return None
+        source_name = os.path.splitext(
+            os.path.basename(self._config_source))[0].lower()
+        source_name = re.sub(r'[^a-z0-9_]+', '_', source_name).strip('_')
+        if not source_name:
+            return None
+        return source_name + "_online"
+    def _handle_connect(self):
+        if not self._is_optional:
+            return
+        save_variables = self._printer.lookup_object('save_variables', None)
+        if save_variables is None:
+            return
+        varname = self._get_optional_status_varname()
+        if varname is None:
+            return
+        save_variables.save_variable(varname, self._is_available)
+    def probe_optional_startup(self):
+        if not self._is_optional or self._identify_complete:
+            return
+        if self._mcu.is_fileoutput():
+            return
+        try:
+            self._probe_attach()
+        except error as e:
+            self._mark_optional_offline(str(e))
     def _handle_shutdown(self, params):
         if self._is_shutdown:
             return
@@ -777,17 +842,43 @@ class MCUConnectHelper:
             self._clocksync.connect(self._serial)
         except serialhdl.error as e:
             raise error(str(e))
+    def _probe_attach(self, connect_timeout=3., identify_timeout=1.5):
+        self._restart_helper.check_restart_on_attach()
+        try:
+            if self._canbus_iface is not None:
+                cbid = self._printer.lookup_object('canbus_ids')
+                nodeid = cbid.get_nodeid(self._serialport)
+                self._serial.connect_canbus(self._serialport, nodeid,
+                                            self._canbus_iface,
+                                            connect_timeout=connect_timeout,
+                                            identify_timeout=identify_timeout)
+            elif self._baud:
+                rts = self._restart_helper.lookup_attach_uart_rts()
+                self._serial.connect_uart(self._serialport, self._baud, rts,
+                                          connect_timeout=connect_timeout,
+                                          identify_timeout=identify_timeout)
+            else:
+                self._serial.connect_pipe(self._serialport,
+                                          connect_timeout=connect_timeout,
+                                          identify_timeout=identify_timeout)
+        except serialhdl.error as e:
+            raise error(str(e))
+        finally:
+            self._serial.disconnect()
     def _mcu_identify(self):
+        if self._identify_complete:
+            return
         if self._mcu.is_fileoutput():
             self._attach_file()
         else:
-            self._attach()
-        logging.info(self.log_info())
-        # Setup shutdown handling
-        self._emergency_stop_cmd = self._mcu.lookup_command("emergency_stop")
-        self._mcu.register_response(self._handle_shutdown, 'shutdown')
-        self._mcu.register_response(self._handle_shutdown, 'is_shutdown')
-        self._mcu.register_response(self._handle_starting, 'starting')
+            try:
+                self._attach()
+            except error as e:
+                if not self._is_optional:
+                    raise
+                self._mark_optional_offline(str(e))
+                return
+        self._finalize_identify()
     def _analyze_shutdown(self, msg, details):
         if self._mcu.is_fileoutput():
             return
@@ -846,6 +937,8 @@ class MCUStatsHelper:
         self._mcu_tick_stddev = c * math.sqrt(max(0., diff))
         self._mcu_tick_awake = tick_sum / self._mcu_freq
     def _mcu_identify(self):
+        if not self._mcu.is_available():
+            return
         self._mcu_freq = self._mcu.get_constant_float('CLOCK_FREQ')
         self._stats_sumsq_base = self._mcu.get_constant_float(
             'STATS_SUMSQ_BASE')
@@ -856,6 +949,8 @@ class MCUStatsHelper:
         self._get_status_info['mcu_constants'] = msgparser.get_constants()
         self._mcu.register_response(self._handle_mcu_stats, 'stats')
     def _ready(self):
+        if not self._mcu.is_available():
+            return
         if self._mcu.is_fileoutput():
             return
         # Check that reported mcu frequency is in range
@@ -872,8 +967,12 @@ class MCUStatsHelper:
                     % (self._name, mcu_freq_mhz, calc_freq_mhz))
             pconfig.runtime_warning(msg)
     def get_status(self, eventtime=None):
+        if not self._mcu.is_available():
+            return {}
         return dict(self._get_status_info)
     def stats(self, eventtime):
+        if not self._mcu.is_available():
+            return False, ''
         load = "mcu_awake=%.03f mcu_task_avg=%.06f mcu_task_stddev=%.06f" % (
             self._mcu_tick_awake, self._mcu_tick_avg, self._mcu_tick_stddev)
         stats = ' '.join([load, self._serial.stats(eventtime),
@@ -902,7 +1001,8 @@ class MCUConfigHelper:
         self._mcu_freq = 0.
         self._reserved_move_slots = 0
         # Register handlers
-        printer.lookup_object('pins').register_chip(self._name, mcu)
+        if self._conn_helper.is_available():
+            printer.lookup_object('pins').register_chip(self._name, mcu)
         printer.register_event_handler("klippy:mcu_identify",
                                        self._mcu_identify)
         printer.register_event_handler("klippy:connect", self._connect)
@@ -962,6 +1062,8 @@ class MCUConfigHelper:
                 self._name,))
         return config_params
     def _connect(self):
+        if not self._mcu.is_available():
+            return
         config_params = self._send_get_config()
         if not config_params['is_config']:
             restart_helper = self._conn_helper.get_restart_helper()
@@ -992,6 +1094,8 @@ class MCUConfigHelper:
         log_info = self._conn_helper.log_info() + "\n" + move_msg
         self._printer.set_rollover_info(self._name, log_info, log=False)
     def _mcu_identify(self):
+        if not self._mcu.is_available():
+            return
         self._mcu_freq = self._mcu.get_constant_float('CLOCK_FREQ')
         ppins = self._printer.lookup_object('pins')
         pin_resolver = ppins.get_pin_resolver(self._name)
@@ -1007,6 +1111,9 @@ class MCUConfigHelper:
                         % (self._name, MAX_NOMINAL_DURATION, max_possible))
     # Config creation helpers
     def setup_pin(self, pin_type, pin_params):
+        if not self._mcu.is_available():
+            raise pins.error("pin type %s not supported on unavailable mcu"
+                             % (pin_type,))
         pcs = {'endstop': MCU_endstop,
                'digital_out': MCU_digital_out, 'pwm': MCU_pwm, 'adc': MCU_adc}
         if pin_type not in pcs:
@@ -1057,6 +1164,10 @@ class MCU:
         return self._name
     def get_printer(self):
         return self._printer
+    def is_available(self):
+        return self._conn_helper.is_available()
+    def probe_optional_startup(self):
+        self._conn_helper.probe_optional_startup()
     def is_fileoutput(self):
         return self._printer.get_start_args().get('debugoutput') is not None
     # MCU Configuration wrappers
@@ -1118,6 +1229,8 @@ class MCU:
         return offset, freq
     # Statistics wrappers
     def get_status(self, eventtime=None):
+        if not self.is_available():
+            return {}
         return self._stats_helper.get_status(eventtime)
     def stats(self, eventtime):
         return self._stats_helper.stats(eventtime)
@@ -1130,6 +1243,11 @@ def add_printer_objects(config):
     for s in config.get_prefix_sections('mcu '):
         printer.add_object(s.section, MCU(
             s, clocksync.SecondarySync(reactor, mainsync)))
+
+def probe_optional_startup(config):
+    printer = config.get_printer()
+    for _name, m in printer.lookup_objects('mcu'):
+        m.probe_optional_startup()
 
 def get_printer_mcu(printer, name):
     if name == 'mcu':

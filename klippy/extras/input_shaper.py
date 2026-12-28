@@ -5,6 +5,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import collections
+import logging
 import chelper
 from . import shaper_defs
 
@@ -95,10 +96,17 @@ class AxisInputShaper:
 class InputShaper:
     def __init__(self, config):
         self.printer = config.get_printer()
+        self.config_section = config.get_name()
+        self._allow_dual_carriage_shaping = True
         self.printer.register_event_handler("klippy:connect", self.connect)
         self.printer.register_event_handler("dual_carriage:update_kinematics",
                                             self._update_kinematics)
         self.toolhead = None
+        for tool_name, suffix in [('extruder', ''), ('flexible_extruder', '_flexible_extruder')]:
+            for axis in ['x', 'y', 'z']:
+                config.get('shaper_type_%s%s' % (axis, suffix), 'mzv')
+                config.getfloat('damping_ratio_%s%s' % (axis, suffix), 0.001, minval=0.)
+                config.getfloat('shaper_freq_%s%s' % (axis, suffix), 0., minval=0.)
         self.shapers = [AxisInputShaper('x', config),
                         AxisInputShaper('y', config),
                         AxisInputShaper('z', config)]
@@ -111,12 +119,30 @@ class InputShaper:
                                desc=self.cmd_SET_INPUT_SHAPER_help)
     def get_shapers(self):
         return self.shapers
+    def apply_calibration_result(self, tool_id, axis, shaper_type, shaper_freq, damping_ratio=None):
+        axis_lower = axis.lower()
+        if axis_lower not in ['x', 'y', 'z']:
+            return
+        suffix = '' if tool_id == 0 else '_flexible_extruder'
+        shaper_idx = ord(axis_lower) - ord('x')
+        configfile = self.printer.lookup_object('configfile')
+        section = self.config_section
+        configfile.set(section, 'shaper_type_%s%s' % (axis_lower, suffix), shaper_type)
+        configfile.set(section, 'shaper_freq_%s%s' % (axis_lower, suffix), "%.1f" % shaper_freq)
+        if damping_ratio is not None:
+            configfile.set(section, 'damping_ratio_%s%s' % (axis_lower, suffix), "%.3f" % damping_ratio)
+        self.shapers[shaper_idx].params.shaper_type = shaper_type
+        self.shapers[shaper_idx].params.shaper_freq = shaper_freq
+        if damping_ratio is not None:
+            self.shapers[shaper_idx].params.damping_ratio = damping_ratio
+        self.shapers[shaper_idx].n, self.shapers[shaper_idx].A, self.shapers[shaper_idx].T = \
+            self.shapers[shaper_idx].params.get_shaper()
     def connect(self):
         self.toolhead = self.printer.lookup_object("toolhead")
         dual_carriage = self.printer.lookup_object('dual_carriage', None)
         if dual_carriage is not None:
             for shaper in self.shapers:
-                if shaper.is_enabled():
+                if shaper.is_enabled() and not self._allow_dual_carriage_shaping:
                     raise self.printer.config_error(
                             'Input shaper parameters cannot be configured via'
                             ' [input_shaper] section with dual_carriage(s) '
@@ -192,9 +218,10 @@ class InputShaper:
             for shaper in self.shapers:
                 shaper.update(gcmd)
             self._update_input_shaping()
-        for ind, shaper in enumerate(self.shapers):
-            if ind < 2 or shaper.is_enabled():
-                shaper.report(gcmd)
+        else:
+            for ind, shaper in enumerate(self.shapers):
+                if ind < 2 or shaper.is_enabled():
+                    shaper.report(gcmd)
 
 def load_config(config):
     return InputShaper(config)

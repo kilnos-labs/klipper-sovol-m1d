@@ -89,6 +89,23 @@ class BatchBulkHelper:
     def add_client(self, client_cb):
         self.client_cbs.append(client_cb)
         self._start()
+    def remove_client(self, client_cb):
+        if client_cb not in self.client_cbs:
+            return
+        self.client_cbs.remove(client_cb)
+        if self.is_started and not self.client_cbs:
+            self._stop()
+    def restart(self, client_filter=None):
+        client_cbs = list(self.client_cbs)
+        if client_filter is not None:
+            client_cbs = [cb for cb in client_cbs if client_filter(cb)]
+        if self.is_started:
+            self._stop()
+        else:
+            del self.client_cbs[:]
+        self.client_cbs.extend(client_cbs)
+        if self.client_cbs:
+            self._start()
     # Webhooks registration
     def _add_api_client(self, web_request):
         whbatch = BatchWebhooksClient(web_request)

@@ -44,6 +44,8 @@ class PauseResume:
         }
     def is_sd_active(self):
         return self.v_sd is not None and self.v_sd.is_active()
+    def is_sd_file_loaded(self):
+        return self.v_sd is not None and self.v_sd.file_path() is not None
     def send_pause_command(self):
         # This sends the appropriate pause command from an event.  Note
         # the difference between pause_command_sent and is_paused, the
@@ -79,9 +81,13 @@ class PauseResume:
             gcmd.respond_info("Print is not paused, resume aborted")
             return
         velocity = gcmd.get_float('VELOCITY', self.recover_velocity)
-        self.gcode.run_script_from_command(
+        preserve_offset = gcmd.get('PRESERVE_GCODE_OFFSET', '').upper()
+        restore_cmd = (
             "RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f"
             % (velocity))
+        if preserve_offset:
+            restore_cmd += " PRESERVE_GCODE_OFFSET=%s" % (preserve_offset,)
+        self.gcode.run_script_from_command(restore_cmd)
         self.send_resume_command()
         self.is_paused = False
     cmd_CLEAR_PAUSE_help = (
@@ -90,7 +96,7 @@ class PauseResume:
         self.is_paused = self.pause_command_sent = False
     cmd_CANCEL_PRINT_help = ("Cancel the current print")
     def cmd_CANCEL_PRINT(self, gcmd):
-        if self.is_sd_active() or self.sd_paused:
+        if self.is_sd_active() or self.sd_paused or self.is_sd_file_loaded():
             self.v_sd.do_cancel()
         else:
             gcmd.respond_info("action:cancel")

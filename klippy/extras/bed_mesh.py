@@ -103,6 +103,7 @@ class BedMesh:
         self.base_fade_target = config.getfloat('fade_target', None)
         self.fade_target = 0.
         self.tool_offset = 0.
+        self.change = False
         self.gcode = self.printer.lookup_object('gcode')
         self.splitter = MoveSplitter(config, self.gcode)
         # setup persistent storage
@@ -121,14 +122,18 @@ class BedMesh:
         self.gcode.register_command(
             'BED_MESH_OFFSET', self.cmd_BED_MESH_OFFSET,
             desc=self.cmd_BED_MESH_OFFSET_help)
+        self.gcode.register_command(
+            'BED_MESH_CHANGE_EXTRUDERZ', self.cmd_BED_MESH_CHANGE_EXTRUDERZ,
+            desc=self.cmd_BED_MESH_CHANGE_EXTRUDERZ_help)
+
         # Register dump webhooks
         webhooks = self.printer.lookup_object('webhooks')
         webhooks.register_endpoint(
             "bed_mesh/dump_mesh", self._handle_dump_request
         )
         # Register transform
-        gcode_move = self.printer.load_object(config, 'gcode_move')
-        gcode_move.set_move_transform(self)
+        self.gcode_move = self.printer.load_object(config, 'gcode_move')
+        self.gcode_move.set_move_transform(self)
         # initialize status dict
         self.update_status()
     def handle_connect(self):
@@ -166,9 +171,9 @@ class BedMesh:
         self.tool_offset = 0.
         self.z_mesh = mesh
         self.splitter.initialize(mesh, self.fade_target)
+        self.printer.send_event("bed_mesh:set_mesh", self)
         # cache the current position before a transform takes place
-        gcode_move = self.printer.lookup_object('gcode_move')
-        gcode_move.reset_last_position()
+        self.gcode_move.reset_last_position()
         self.update_status()
     def get_z_factor(self, z_pos):
         z_pos += self.tool_offset
@@ -188,7 +193,11 @@ class BedMesh:
             # return current position minus the current z-adjustment
             cur_pos = self.toolhead.get_position()
             x, y, z = cur_pos[:3]
-            max_adj = self.z_mesh.calc_z(x, y)
+            primary_max_adj = self.z_mesh.calc_z(x, y)
+            max_adj = primary_max_adj
+            if self.splitter.mode != "PRIMARY":
+                ancillary_pos = self.splitter.get_ancillary_position(cur_pos)
+                max_adj = self.z_mesh.calc_z(*ancillary_pos[:2])
             factor = 1.
             z_adj = max_adj - self.fade_target
             fade_z_pos = z + self.tool_offset
@@ -204,6 +213,12 @@ class BedMesh:
                 factor = constrain(factor, 0., 1.)
             final_z_adj = factor * z_adj + self.fade_target
             self.last_position[:] = [x, y, z - final_z_adj] + cur_pos[3:]
+            if self.splitter.mode != "PRIMARY" and len(cur_pos) >= 5:
+                primary_z_adj = primary_max_adj - self.fade_target
+                primary_final_z_adj = (
+                    factor * primary_z_adj + self.fade_target)
+                self.last_position[4] -= (
+                    primary_final_z_adj - final_z_adj)
         return list(self.last_position)
     def move(self, newpos, speed):
         factor = self.get_z_factor(newpos[2])
@@ -215,7 +230,8 @@ class BedMesh:
                 logging.info(
                     "bed_mesh fade complete: Current Z: %.4f fade_target: %.4f "
                     % (z, self.fade_target))
-            self.toolhead.move([x, y, z + self.fade_target] + newpos[3:], speed)
+            pos = [x, y, z + self.fade_target] + newpos[3:]
+            self.toolhead.move(pos, speed)
         else:
             self.splitter.build_move(self.last_position, newpos, factor)
             while not self.splitter.traverse_complete:
@@ -284,10 +300,15 @@ class BedMesh:
             tool_offset = gcmd.get_float("ZFADE", None)
             if tool_offset is not None:
                 self.tool_offset = tool_offset
-            gcode_move = self.printer.lookup_object('gcode_move')
-            gcode_move.reset_last_position()
+            self.gcode_move.reset_last_position()
         else:
             gcmd.respond_info("No mesh loaded to offset")
+    cmd_BED_MESH_CHANGE_EXTRUDERZ_help = "Replace the z-axis of the net bed compensation with the extruder z-axis."
+    def cmd_BED_MESH_CHANGE_EXTRUDERZ(self, gcmd):
+        if gcmd.get_int('CHANGE', 1):
+            self.change = True
+        else:
+            self.change = False
     def _handle_dump_request(self, web_request):
         eventtime = self.printer.get_reactor().monotonic()
         prb = self.printer.lookup_object("probe", None)
@@ -329,8 +350,13 @@ class BedMeshCalibrate:
         self.radius = self.origin = None
         self.mesh_min = self.mesh_max = (0., 0.)
         self.adaptive_margin = config.getfloat('adaptive_margin', 0.0)
+        self.eddy_retries = config.getint(
+            'eddy_retries', 1, minval=0, maxval=3)
         self.bedmesh = bedmesh
         self.mesh_config = collections.OrderedDict()
+        self.expand_mesh = config.getboolean("expand_mesh", False)
+        self.expand_min = config.getfloatlist("expand_min", (0.0, 0.0), count=2)
+        self.expand_max = config.getfloatlist("expand_max", (360.0, 300.0), count=2)
         self._init_mesh_config(config)
         self.probe_mgr = ProbeManager(
             config, self.orig_config, self.probe_finalize
@@ -650,7 +676,26 @@ class BedMeshCalibrate:
             self.update_config(gcmd)
         except BedMeshError as e:
             raise gcmd.error(str(e))
-        self.probe_mgr.start_probe(gcmd)
+        eddy_retries = gcmd.get_int(
+            'EDDY_RETRIES', self.eddy_retries, minval=0, maxval=3)
+        for attempt in range(eddy_retries + 1):
+            try:
+                self.probe_mgr.start_probe(gcmd)
+                return
+            except self.printer.command_error as e:
+                can_retry = (
+                    attempt < eddy_retries
+                    and not self.printer.is_shutdown()
+                    and probe.is_retryable_eddy_error(e))
+                if not can_retry or not probe.reinitialize_eddy_probe(
+                        self.printer):
+                    raise
+                logging.warning(
+                    "Transient eddy error during bed mesh calibration; "
+                    "restarting complete scan: %s", e)
+                gcmd.respond_info(
+                    "Eddy probe failed during bed mesh calibration (%s). "
+                    "Restarting complete scan..." % (e,))
     def probe_finalize(self, offsets, positions):
         z_offset = offsets[2]
         positions = [[round(p[0], 2), round(p[1], 2), p[2]]
@@ -772,6 +817,9 @@ class BedMeshCalibrate:
                     (len(probed_matrix), str(probed_matrix)))
 
         z_mesh = ZMesh(params, self._profile_name)
+        z_mesh.expand_mesh = self.expand_mesh
+        z_mesh.expand_min = self.expand_min
+        z_mesh.expand_max = self.expand_max
         try:
             z_mesh.build_mesh(probed_matrix)
         except BedMeshError as e:
@@ -1209,20 +1257,22 @@ class RapidScanHelper:
         gcmd_params["SAMPLE_TIME"] = half_window * 2
         self._raise_tool(gcmd, scan_height)
         probe_session = pprobe.start_probe_session(gcmd)
-        offsets = pprobe.get_offsets()
-        initial_move = True
-        for pos, is_probe_pt in self.probe_manager.iter_rapid_path():
-            pos = self._apply_offsets(pos[:2], offsets)
-            toolhead.manual_move(pos, speed)
-            if initial_move:
-                initial_move = False
-                self._move_to_scan_height(gcmd, scan_height)
-            if is_probe_pt:
-                probe_session.run_probe(gcmd)
-        results = probe_session.pull_probed_results()
-        toolhead.get_last_move_time()
-        self.finalize_callback(offsets, results)
-        probe_session.end_probe_session()
+        try:
+            offsets = pprobe.get_offsets()
+            initial_move = True
+            for pos, is_probe_pt in self.probe_manager.iter_rapid_path():
+                pos = self._apply_offsets(pos[:2], offsets)
+                toolhead.manual_move(pos, speed)
+                if initial_move:
+                    initial_move = False
+                    self._move_to_scan_height(gcmd, scan_height)
+                if is_probe_pt:
+                    probe_session.run_probe(gcmd)
+            results = probe_session.pull_probed_results()
+            toolhead.get_last_move_time()
+            self.finalize_callback(offsets, results)
+        finally:
+            probe_session.end_probe_session()
 
     def _raise_tool(self, gcmd, scan_height):
         # If the nozzle is below scan height raise the tool
@@ -1255,14 +1305,86 @@ class RapidScanHelper:
 
 
 class MoveSplitter:
+    A_TARGET_FEEDRATE = 6.
     def __init__(self, config, gcode):
+        self.printer = config.get_printer()
         self.split_delta_z = config.getfloat(
             'split_delta_z', .025, minval=0.01)
         self.move_check_distance = config.getfloat(
             'move_check_distance', 5., minval=3.)
         self.z_mesh = None
         self.fade_offset = 0.
+
+        self.mode = "PRIMARY"
+        self.offset_x = 0.
+        self.offset_y = 0.
+        # Z offset contributed by COPY/MIRROR mode.  Keep this separate from
+        # gcode_move.homing_origin so user Z adjustments survive mode changes.
+        self.mode_z_offset = 0.
+
         self.gcode = gcode
+        self.gcode.register_command(
+            'BED_MESH_SET_MODE', self.cmd_BED_MESH_SET_MODE,
+            desc=self.cmd_BED_MESH_SET_MODE_help)
+
+    cmd_BED_MESH_SET_MODE_help = "Set the compensation mode of the mesh bed"
+    def cmd_BED_MESH_SET_MODE(self, gcmd):
+        mode = gcmd.get("MODE", "PRIMARY")
+        if mode not in ["PRIMARY", "COPY", "MIRROR"]:
+            raise gcmd.error("No existent mode: %s !" % (mode))
+
+        new_mode_z_offset = 0.
+        if mode != "PRIMARY":
+            # Obtain nozzle deviation
+            flexible_extruder = self.printer.lookup_object("flexible_extruder")
+            eventtime = self.printer.get_reactor().monotonic()
+            bound_heater = flexible_extruder.get_status(eventtime)["bound_heater"]
+            if bound_heater == "":
+                raise gcmd.error("No heating head attached !")
+            tool_obj_name = "tool T" + bound_heater[len("Nozzle_"):]
+            tool_offset = self.printer.lookup_object(tool_obj_name).get_offset()
+
+            a_down_distance = self.printer.lookup_object("gcode_macro SETUP_EXTRUDER_Z").variables["down_distance"]
+            t0_tool = self.printer.lookup_object("tool T0", None)
+            t0_z_offset = (t0_tool.get_offset()[2]
+                           if t0_tool is not None else 0.)
+            tool_z_delta = tool_offset[2] - t0_z_offset
+            a_target = a_down_distance - tool_z_delta
+            new_mode_z_offset = tool_z_delta
+
+            offset_x = gcmd.get_float("OFFSET_X", None)
+            if offset_x:
+                self.offset_x = offset_x - tool_offset[0]
+            self.offset_y = -tool_offset[1]
+        else:
+            a_down_distance = self.printer.lookup_object("gcode_macro SETUP_EXTRUDER_Z").variables["down_distance"]
+            a_target = a_down_distance
+        self.mode = mode
+        gcode_move = self.printer.lookup_object("gcode_move")
+        move_status = gcode_move.get_status()
+        homing_origin = move_status.get('homing_origin', (0., 0., 0.))
+        current_z_offset = (homing_origin[2]
+                            if len(homing_origin) > 2 else 0.)
+        old_mode_z_offset = getattr(self, 'mode_z_offset', 0.)
+        target_z_offset = (current_z_offset - old_mode_z_offset
+                           + new_mode_z_offset)
+        offset_cmd = "SET_GCODE_OFFSET Z=%.6f MOVE=1" % (target_z_offset,)
+        previous_speed = move_status['speed']
+        speed_factor = move_status.get('speed_factor', 1.)
+        a_target_feedrate = self.A_TARGET_FEEDRATE / speed_factor
+        try:
+            gcode_move.cmd_G90(
+                self.gcode.create_gcode_command("G90", "G90", {}))
+            gcode_move.cmd_G1(self.gcode.create_gcode_command(
+                "G1", "G1", {"F": a_target_feedrate}))
+            gcode_move.cmd_G1(self.gcode.create_gcode_command(
+                "G1", "G1", {"A": a_target, "F": a_target_feedrate}))
+        finally:
+            gcode_move.cmd_G1(self.gcode.create_gcode_command(
+                "G1", "G1", {"F": previous_speed}))
+        self.gcode.run_script_from_command(offset_cmd)
+        self.mode_z_offset = new_mode_z_offset
+
     def initialize(self, mesh, fade_offset):
         self.z_mesh = mesh
         self.fade_offset = fade_offset
@@ -1277,6 +1399,11 @@ class MoveSplitter:
         axes_d = [np - pp for np, pp in zip(self.next_pos, self.prev_pos)]
         self.total_move_length = math.sqrt(sum([d*d for d in axes_d[:3]]))
         self.axis_move = [not isclose(d, 0., abs_tol=1e-10) for d in axes_d]
+        if self.mode != "PRIMARY":
+            # self.extruder_z_offset = self.calc_ancillary_z_offset(prev_pos) - self.z_offset
+            self.other_z_offset = self.calc_ancillary_z_offset(prev_pos)
+            self.extruder_z_offset = self.z_offset - self.other_z_offset
+
     def _calc_z_offset(self, pos):
         z = self.z_mesh.calc_z(pos[0], pos[1])
         offset = self.fade_offset
@@ -1291,6 +1418,19 @@ class MoveSplitter:
             if self.axis_move[i]:
                 self.current_pos[i] = lerp(
                     t, self.prev_pos[i], self.next_pos[i])
+
+    def get_ancillary_position(self, pos):
+        offset_x = 0
+        if self.mode == "COPY":
+            offset_x = self.offset_x
+        elif self.mode == "MIRROR":
+            offset_x = self.offset_x - 2 * pos[0]
+        return [pos[0] + offset_x, pos[1] + self.offset_y] + pos[2:]
+
+    def calc_ancillary_z_offset(self, pos):
+        extruder_z_pos = self.get_ancillary_position(pos)
+        return self._calc_z_offset(extruder_z_pos)
+    
     def split(self):
         if not self.traverse_complete:
             if self.axis_move[0] or self.axis_move[1]:
@@ -1300,29 +1440,66 @@ class MoveSplitter:
                     self.distance_checked += self.move_check_distance
                     self._set_next_move(self.distance_checked)
                     next_z = self._calc_z_offset(self.current_pos)
-                    if abs(next_z - self.z_offset) >= self.split_delta_z:
+
+                    return_flag = False
+
+                    if self.mode != "PRIMARY":
+                        ext_next_z = self.calc_ancillary_z_offset(self.current_pos)
+                        if abs((next_z - ext_next_z) - self.extruder_z_offset) >= self.split_delta_z:
+                            return_flag = True
+                        if abs(ext_next_z - self.other_z_offset) >= self.split_delta_z:
+                            return_flag = True
+                    else:
+                        if abs(next_z - self.z_offset) >= self.split_delta_z:
+                            return_flag = True
+
+                    if return_flag:
                         self.z_offset = next_z
                         newpos = list(self.current_pos)
-                        newpos[2] += self.z_offset
+                        if self.mode != "PRIMARY":
+                            self.other_z_offset = ext_next_z
+                            self.extruder_z_offset = next_z - ext_next_z
+                            if len(newpos) >= 5:
+                                newpos[4] += self.extruder_z_offset
+                            else:
+                                logging.info(
+                                    "bed_mesh: split newpos<%d> no A-axis"
+                                    " (mode=%s)", len(newpos), self.mode)
+                            newpos[2] += self.other_z_offset
+                        else:
+                            newpos[2] += self.z_offset
                         return newpos
             # end of move reached
             self.current_pos[:] = self.next_pos
             self.z_offset = self._calc_z_offset(self.current_pos)
+            if self.mode != "PRIMARY":
+                self.other_z_offset = self.calc_ancillary_z_offset(self.current_pos)
+                self.extruder_z_offset = self.z_offset - self.other_z_offset
+                if len(self.current_pos) >= 5:
+                    self.current_pos[4] += self.extruder_z_offset
+                else:
+                    logging.info(
+                        "bed_mesh: traverse current_pos<%d> no A-axis"
+                        " (mode=%s)", len(self.current_pos), self.mode)
+                self.current_pos[2] += self.other_z_offset
+            else:
+                self.current_pos[2] += self.z_offset
             # Its okay to add Z-Offset to the final move, since it will not be
             # used again.
-            self.current_pos[2] += self.z_offset
             self.traverse_complete = True
             return self.current_pos
         else:
             # Traverse complete
             return None
 
-
 class ZMesh:
     def __init__(self, params, name):
         self.profile_name = name or "adaptive-%X" % (id(self),)
         self.probed_matrix = self.mesh_matrix = None
         self.mesh_params = params
+        self.expand_mesh = False
+        self.expand_min = (0.0, 0.0)
+        self.expand_max = (360.0, 300.0)
         self.mesh_offsets = [0., 0.]
         logging.debug('bed_mesh: probe/mesh parameters:')
         for key, value in self.mesh_params.items():
@@ -1405,6 +1582,15 @@ class ZMesh:
     def build_mesh(self, z_matrix):
         self.probed_matrix = z_matrix
         self._sample(z_matrix)
+        if self.expand_mesh:
+            if (self.expand_min[0] > self.mesh_x_min or
+                self.expand_min[1] > self.mesh_y_min or
+                self.expand_max[0] < self.mesh_x_max or
+                self.expand_max[1] < self.mesh_y_max):
+                raise BedMeshError(
+                    "bed_mesh: expand_min/expand_max must contain mesh_min/mesh_max"
+                )
+
         self.print_mesh(logging.debug)
     def set_zero_reference(self, xpos, ypos):
         offset = self.calc_z(xpos, ypos)
@@ -1426,12 +1612,26 @@ class ZMesh:
         return self.mesh_y_min + self.mesh_y_dist * index
     def calc_z(self, x, y):
         if self.mesh_matrix is not None:
-            tbl = self.mesh_matrix
-            tx, xidx = self._get_linear_index(x + self.mesh_offsets[0], 0)
-            ty, yidx = self._get_linear_index(y + self.mesh_offsets[1], 1)
-            z0 = lerp(tx, tbl[yidx][xidx], tbl[yidx][xidx+1])
-            z1 = lerp(tx, tbl[yidx+1][xidx], tbl[yidx+1][xidx+1])
-            return lerp(ty, z0, z1)
+            x += self.mesh_offsets[0]
+            y += self.mesh_offsets[1]
+            if self.expand_mesh:
+                ex_xmin, ex_ymin = self.expand_min
+                ex_xmax, ex_ymax = self.expand_max
+                x_clamped = max(ex_xmin, min(x, ex_xmax))
+                y_clamped = max(ex_ymin, min(y, ex_ymax))
+                tx, xidx, xnext = self._get_extended_index(x_clamped, 0)
+                ty, yidx, ynext = self._get_extended_index(y_clamped, 1)
+                tbl = self.mesh_matrix
+                z0 = lerp(tx, tbl[yidx][xidx], tbl[yidx][xnext])
+                z1 = lerp(tx, tbl[ynext][xidx], tbl[ynext][xnext])
+                return lerp(ty, z0, z1)
+            else:
+                tx, xidx = self._get_linear_index(x, 0)
+                ty, yidx = self._get_linear_index(y, 1)
+                tbl = self.mesh_matrix
+                z0 = lerp(tx, tbl[yidx][xidx], tbl[yidx][xidx+1])
+                z1 = lerp(tx, tbl[yidx+1][xidx], tbl[yidx+1][xidx+1])
+                return lerp(ty, z0, z1)
         else:
             # No mesh table generated, no z-adjustment
             return 0.
@@ -1442,6 +1642,33 @@ class ZMesh:
             return mesh_min, mesh_max
         else:
             return 0., 0.
+    def _get_extended_index(self, coord, axis):
+        # Inside the measured mesh, retain the normal interpolated lookup.
+        # Outside it, extrapolate from the nearest two probed rows/columns
+        # instead of the bicubic subdivisions, whose edge slope is flattened
+        # by duplicated spline control points.
+        if axis == 0:
+            mesh_min = self.mesh_x_min
+            mesh_max = self.mesh_x_max
+            mesh_cnt = self.mesh_x_count
+            probe_step = self.x_mult
+            cfunc = self.get_x_coordinate
+        else:
+            mesh_min = self.mesh_y_min
+            mesh_max = self.mesh_y_max
+            mesh_cnt = self.mesh_y_count
+            probe_step = self.y_mult
+            cfunc = self.get_y_coordinate
+        if mesh_min <= coord <= mesh_max:
+            t, idx = self._get_linear_index(coord, axis)
+            return t, idx, idx + 1
+        if coord < mesh_min:
+            idx, next_idx = 0, probe_step
+        else:
+            next_idx = mesh_cnt - 1
+            idx = next_idx - probe_step
+        distance = cfunc(next_idx) - cfunc(idx)
+        return (coord - cfunc(idx)) / distance, idx, next_idx
     def get_z_average(self):
         if self.mesh_matrix is not None:
             avg_z = (sum([sum(x) for x in self.mesh_matrix]) /
@@ -1718,6 +1945,9 @@ class ProfileManager:
         probed_matrix = profile['points']
         mesh_params = profile['mesh_params']
         z_mesh = ZMesh(mesh_params, prof_name)
+        z_mesh.expand_mesh = self.bedmesh.bmc.expand_mesh
+        z_mesh.expand_min = self.bedmesh.bmc.expand_min
+        z_mesh.expand_max = self.bedmesh.bmc.expand_max
         try:
             z_mesh.build_mesh(probed_matrix)
         except BedMeshError as e:

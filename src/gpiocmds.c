@@ -58,8 +58,11 @@ digital_load_event(struct timer *timer)
 {
     // Apply next update and remove it from queue
     struct digital_out_s *d = container_of(timer, struct digital_out_s, timer);
-    if (move_queue_empty(&d->mq))
-        shutdown("Missed scheduling of next digital out event");
+    if (move_queue_empty(&d->mq)) {
+        // shutdown("Missed scheduling of next digital out event");
+        output("Missed scheduling of next digital out event");
+        return SF_DONE;
+    }
     struct move_node *mn = move_queue_pop(&d->mq);
     struct digital_move *m = container_of(mn, struct digital_move, node);
     uint32_t on_duration = m->on_duration;
@@ -146,6 +149,8 @@ command_queue_digital_out(uint32_t *args)
 {
     struct digital_out_s *d = oid_lookup(args[0], command_config_digital_out);
     struct digital_move *m = move_alloc();
+    if (m == NULL)
+        return;
     uint32_t time = m->waketime = args[1];
     m->on_duration = args[2];
 

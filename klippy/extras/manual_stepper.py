@@ -38,10 +38,36 @@ class ManualStepper:
         self.gaxis_limit_velocity = self.gaxis_limit_accel = 0.
         # Register commands
         stepper_name = self.name.split()[1]
-        gcode = self.printer.lookup_object('gcode')
-        gcode.register_mux_command('MANUAL_STEPPER', "STEPPER",
+        self.gcode = self.printer.lookup_object('gcode')
+        self.gcode.register_mux_command('MANUAL_STEPPER', "STEPPER",
                                    stepper_name, self.cmd_MANUAL_STEPPER,
                                    desc=self.cmd_MANUAL_STEPPER_help)
+        self.gcode.register_mux_command('MANUAL_STEPPER_HOMING', "STEPPER",
+                                   stepper_name, self.cmd_MANUAL_STEPPER_HOMING,
+                                   desc=self.cmd_MANUAL_STEPPER_HOMING_help)
+        self.home_state = False
+        self.homing_speed = config.getfloat('homing_speed', 5)
+        self.homing_retract_dist = config.getfloat('homing_retract', -2, minval=-30, maxval=30)
+        self.second_homing_speed = config.getfloat('second_homing_speed', 2)
+        self.position_endstop = config.getfloat('position_endstop', 0)
+        # Define the direction of the arrival limit switch: self.home_move_pos2 -> self.home_move_pos1
+        if self.homing_retract_dist < 0:  
+            self.home_move_pos2 = self.pos_min
+            self.home_move_pos1 = self.pos_max 
+        else:
+            self.home_move_pos2 = self.pos_max
+            self.home_move_pos1 = self.pos_min
+        self.printer.register_event_handler("klippy:ready", self._handle_ready)
+    def _handle_ready(self):
+        # save original M18 M84
+        self.original_M18 = self.gcode.register_command("M18", None)
+        self.original_M84 = self.gcode.register_command("M84", None)
+        # register new M18 M84
+        self.gcode.register_command("M18", self.cmd_M18)
+        self.gcode.register_command("M84", self.cmd_M18)
+    def cmd_M18(self, gcmd):
+        self.home_state = False
+        self.original_M18(gcmd)
     def get_name(self):
         return self.name
     def sync_print_time(self):
@@ -119,6 +145,41 @@ class ManualStepper:
             self.do_move(movepos, speed, accel, sync)
         elif gcmd.get_int('SYNC', 0):
             self.sync_print_time()
+    def get_endstop_state(self):
+        if self.can_home:
+            endstop = self.rail.get_endstops()
+            for mcu_endstop, name in endstop:
+                if name == self.name:
+                    print_time = self.printer.lookup_object('toolhead').get_last_move_time()
+                    state = mcu_endstop.query_endstop(print_time)
+                    return not not state
+        return None
+    def get_status(self, eventtime):
+        return {"home_state": self.home_state}
+    def run_manual_stepper_cmd(self, cmd_params):
+        gcmd_home = self.gcode.create_gcode_command("MANUAL_STEPPER","MANUAL_STEPPER",cmd_params)
+        self.cmd_MANUAL_STEPPER(gcmd_home)
+    cmd_MANUAL_STEPPER_HOMING_help = "manually stepper homing"
+    def cmd_MANUAL_STEPPER_HOMING(self, gcmd):
+        if not self.can_home:
+            raise self.printer.command_error(
+                "No endstop for this manual stepper")
+        state = self.get_endstop_state()
+        if state is None:
+            raise self.printer.command_error(
+                "Not find %s endstop !" % (self.name))
+        if state:
+            self.run_manual_stepper_cmd({'SET_POSITION':self.home_move_pos1})
+            self.run_manual_stepper_cmd({'MOVE':self.home_move_pos2, 'SPEED':self.homing_speed, 'STOP_ON_ENDSTOP':-1})
+        else:
+            self.run_manual_stepper_cmd({'SET_POSITION':self.home_move_pos2})
+            self.run_manual_stepper_cmd({'MOVE':self.home_move_pos1, 'SPEED':self.homing_speed, 'STOP_ON_ENDSTOP':1})
+        self.run_manual_stepper_cmd({'SET_POSITION':0})
+        self.run_manual_stepper_cmd({'MOVE':self.homing_retract_dist, 'SPEED':self.homing_speed})
+        self.run_manual_stepper_cmd({'SET_POSITION':self.home_move_pos2})
+        self.run_manual_stepper_cmd({'MOVE':self.home_move_pos1, 'SPEED':self.second_homing_speed, 'STOP_ON_ENDSTOP':1})
+        self.run_manual_stepper_cmd({'SET_POSITION':self.position_endstop})
+        self.home_state = True
     # Register as a gcode axis
     def command_with_gcode_axis(self, gcmd):
         gcode_move = self.printer.lookup_object("gcode_move")

@@ -133,9 +133,8 @@ class KeyboardReader:
                 data.append((val >> (8 * b)) & 0xff)
         data = data[:count]
         if filename is not None:
-            f = open(filename, 'wb')
-            f.write(data)
-            f.close()
+            with open(filename, 'wb') as f:
+                f.write(data)
             self.output("Wrote %d bytes to '%s'" % (len(data), filename))
             return
         for i in range((count + 15) // 16):

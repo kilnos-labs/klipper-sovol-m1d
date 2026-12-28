@@ -245,16 +245,17 @@ class PrinterOutputPin:
         template = gcmd.get('TEMPLATE', None)
         if (value is None) == (template is None):
             raise gcmd.error("SET_PIN command must specify VALUE or TEMPLATE")
-        # Check for template setting
         if template is not None:
             self.template_eval.set_template(gcmd, self._template_update)
             return
-        # Read requested value
         value /= self.scale
         if not self.is_pwm and value not in [0., 1.]:
             raise gcmd.error("Invalid pin value")
-        # Queue requested value
-        self.gcrq.queue_gcode_request(value)
+        async_mode = gcmd.get_int('ASYNC', 0)
+        if async_mode:
+            self.gcrq.send_async_request(value)
+        else:
+            self.gcrq.queue_gcode_request(value)
 
 def load_config_prefix(config):
     return PrinterOutputPin(config)

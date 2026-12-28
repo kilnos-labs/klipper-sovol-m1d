@@ -114,12 +114,14 @@ class Printer:
     def _read_config(self):
         self.objects['configfile'] = pconfig = configfile.PrinterConfig(self)
         config = pconfig.read_main_config()
-        if self.bglogger is not None:
-            pconfig.log_config(config)
+        # if self.bglogger is not None:
+        #     pconfig.log_config(config)
         # Create printer components
         for m in [pins, mcu]:
             m.add_printer_objects(config)
-        for section_config in config.get_prefix_sections(''):
+        mcu.probe_optional_startup(config)
+        pconfig._build_status_config(config)
+        for section_config in config.get_prefix_sections_filtered(''):
             self.load_object(config, section_config.get_name(), None)
         for m in [toolhead]:
             m.add_printer_objects(config)

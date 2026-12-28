@@ -13,7 +13,8 @@ class SaveVariables:
         self.allVariables = {}
         try:
             if not os.path.exists(self.filename):
-                open(self.filename, "w").close()
+                with open(self.filename, "w"):
+                    pass
             self.loadVariables()
         except self.printer.command_error as e:
             raise config.error(str(e))
@@ -33,6 +34,28 @@ class SaveVariables:
             logging.exception(msg)
             raise self.printer.command_error(msg)
         self.allVariables = allvars
+    def _write_variables(self, newvars, error):
+        varfile = configparser.ConfigParser()
+        varfile.add_section('Variables')
+        for name, val in sorted(newvars.items()):
+            varfile.set('Variables', name, repr(val))
+        try:
+            with open(self.filename, "w") as f:
+                varfile.write(f)
+        except:
+            msg = "Unable to save variable"
+            logging.exception(msg)
+            raise error(msg)
+        self.loadVariables()
+    def save_variable(self, varname, value):
+        if varname.lower() != varname:
+            raise self.printer.command_error(
+                "VARIABLE must not contain upper case")
+        if self.allVariables.get(varname, None) == value:
+            return
+        newvars = dict(self.allVariables)
+        newvars[varname] = value
+        self._write_variables(newvars, self.printer.command_error)
     cmd_SAVE_VARIABLE_help = "Save arbitrary variables to disk"
     def cmd_SAVE_VARIABLE(self, gcmd):
         varname = gcmd.get('VARIABLE')
@@ -45,20 +68,7 @@ class SaveVariables:
             raise gcmd.error("Unable to parse '%s' as a literal" % (value,))
         newvars = dict(self.allVariables)
         newvars[varname] = value
-        # Write file
-        varfile = configparser.ConfigParser()
-        varfile.add_section('Variables')
-        for name, val in sorted(newvars.items()):
-            varfile.set('Variables', name, repr(val))
-        try:
-            f = open(self.filename, "w")
-            varfile.write(f)
-            f.close()
-        except:
-            msg = "Unable to save variable"
-            logging.exception(msg)
-            raise gcmd.error(msg)
-        self.loadVariables()
+        self._write_variables(newvars, gcmd.error)
     def get_status(self, eventtime):
         return {'variables': self.allVariables}
 

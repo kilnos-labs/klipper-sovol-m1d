@@ -92,13 +92,12 @@ class AccelQueryHelper:
                 os.nice(20)
             except:
                 pass
-            f = open(filename, "w")
-            f.write("#time,accel_x,accel_y,accel_z\n")
-            samples = self.samples or self.get_samples()
-            for t, accel_x, accel_y, accel_z in samples:
-                f.write("%.6f,%.6f,%.6f,%.6f\n" % (
-                    t, accel_x, accel_y, accel_z))
-            f.close()
+            with open(filename, 'w') as f:
+                f.write("#time,accel_x,accel_y,accel_z\n")
+                samples = self.samples or self.get_samples()
+                for t, accel_x, accel_y, accel_z in samples:
+                    f.write("%.6f,%.6f,%.6f,%.6f\n" % (
+                        t, accel_x, accel_y, accel_z))
         write_proc = multiprocessing.Process(target=write_impl)
         write_proc.daemon = True
         write_proc.start()

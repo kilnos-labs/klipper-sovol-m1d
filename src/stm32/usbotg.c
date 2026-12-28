@@ -14,6 +14,8 @@
 #include "internal.h" // GPIO
 #include "sched.h" // DECL_INIT
 
+#define CONFIG_USE_GD32F4 1
+
 #if CONFIG_STM32_USB_PB14_PB15
   #define IS_OTG_HS 1
   #define GPIO_D_NEG GPIO('B', 14)
@@ -66,6 +68,23 @@ usb_irq_enable(void)
                   (USB_PERIPH_BASE + USB_OTG_IN_ENDPOINT_BASE + ((EP) << 5)))
 #define EPOUT(EP) ((USB_OTG_OUTEndpointTypeDef*)                        \
                    (USB_PERIPH_BASE + USB_OTG_OUT_ENDPOINT_BASE + ((EP) << 5)))
+
+
+void USB_FlushTxFifo(uint32_t num)
+{
+    uint32_t count = 0U;
+
+    OTG->GRSTCTL = (USB_OTG_GRSTCTL_TXFFLSH | (num << 6));
+
+    do
+    {
+        if (++count > 200000U)
+        {
+            return ;
+        }
+    } while ((OTG->GRSTCTL & USB_OTG_GRSTCTL_TXFFLSH) ==         USB_OTG_GRSTCTL_TXFFLSH);
+}
+
 
 // Setup the USB fifos
 static void
@@ -198,6 +217,9 @@ usb_read_bulk_out(void *data, uint_fast8_t max_len)
     uint32_t grx = peek_rx_queue(USB_CDC_EP_BULK_OUT);
     if (!grx) {
         // Wait for packet
+    #if CONFIG_USE_GD32F4
+        enable_rx_endpoint(USB_CDC_EP_BULK_OUT); // fix-wang
+    #endif
         OTG->GINTMSK |= USB_OTG_GINTMSK_RXFLVLM;
         usb_irq_enable();
         return -1;
@@ -235,6 +257,11 @@ usb_read_ep0(void *data, uint_fast8_t max_len)
     usb_irq_disable();
     uint32_t grx = peek_rx_queue(0);
     if (!grx) {
+
+    #if CONFIG_USE_GD32F4
+        enable_rx_endpoint(0);// fix-wang
+    #endif
+
         // Wait for packet
         OTG->GINTMSK |= USB_OTG_GINTMSK_RXFLVLM;
         usb_irq_enable();
@@ -293,6 +320,11 @@ usb_read_ep0_setup(void *data, uint_fast8_t max_len)
     usb_irq_enable();
     // Return previously read setup packet
     memcpy(data, setup_buf, max_len);
+
+#if CONFIG_USE_GD32F4
+    USB_FlushTxFifo(0);// fix-wang
+#endif
+
     return max_len;
 }
 
@@ -429,7 +461,11 @@ usb_init(void)
 #if CONFIG_MACH_STM32F446 || CONFIG_MACH_STM32H7 || CONFIG_MACH_STM32F7
     OTG->GOTGCTL = USB_OTG_GOTGCTL_BVALOEN | USB_OTG_GOTGCTL_BVALOVAL;
 #else
-    OTG->GCCFG |= USB_OTG_GCCFG_NOVBUSSENS;
+    #if CONFIG_USE_GD32F4
+        OTG->GCCFG |= USB_OTG_GCCFG_NOVBUSSENS | USB_OTG_GCCFG_VBUSBSEN;
+    #else 
+        OTG->GCCFG |= USB_OTG_GCCFG_NOVBUSSENS;
+    #endif
 #endif
 
     // Route pins

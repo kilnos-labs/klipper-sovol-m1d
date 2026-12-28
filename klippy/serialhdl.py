@@ -83,7 +83,8 @@ class SerialReader:
                     # Done
                     return identify_data
                 identify_data += msgdata
-    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
+    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0,
+                       identify_timeout=5.):
         self.serial_dev = serial_dev
         self.serialqueue = self.ffi_main.gc(
             self.ffi_lib.serialqueue_alloc(serial_dev.fileno(),
@@ -94,7 +95,8 @@ class SerialReader:
         self.background_thread.start()
         # Obtain and load the data dictionary from the firmware
         completion = self.reactor.register_callback(self._get_identify_data)
-        identify_data = completion.wait(self.reactor.monotonic() + 5.)
+        identify_data = completion.wait(self.reactor.monotonic()
+                                        + identify_timeout)
         if identify_data is None:
             logging.info("%sTimeout on connect", self.warn_prefix)
             self.disconnect()
@@ -116,7 +118,8 @@ class SerialReader:
             self.ffi_lib.serialqueue_set_receive_window(
                 self.serialqueue, receive_window)
         return True
-    def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
+    def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0",
+                       connect_timeout=90., identify_timeout=5.):
         import can # XXX
         txid = canbus_nodeid * 2 + 256
         filters = [{"can_id": txid+1, "can_mask": 0x7ff, "extended": False}]
@@ -137,7 +140,7 @@ class SerialReader:
         logging.info("%sStarting CAN connect", self.warn_prefix)
         start_time = self.reactor.monotonic()
         while 1:
-            if self.reactor.monotonic() > start_time + 90.:
+            if self.reactor.monotonic() > start_time + connect_timeout:
                 self._error("Unable to connect")
             try:
                 bus = can.interface.Bus(channel=canbus_iface,
@@ -150,7 +153,7 @@ class SerialReader:
                 self.reactor.pause(self.reactor.monotonic() + 5.)
                 continue
             bus.close = bus.shutdown # XXX
-            ret = self._start_session(bus, b'c', txid)
+            ret = self._start_session(bus, b'c', txid, identify_timeout)
             if not ret:
                 continue
             # Verify correct canbus_nodeid to canbus_uuid mapping
@@ -165,11 +168,12 @@ class SerialReader:
             logging.info("%sFailed to match canbus_uuid - retrying..",
                          self.warn_prefix)
             self.disconnect()
-    def connect_pipe(self, filename):
+    def connect_pipe(self, filename, connect_timeout=90.,
+                     identify_timeout=5.):
         logging.info("%sStarting connect", self.warn_prefix)
         start_time = self.reactor.monotonic()
         while 1:
-            if self.reactor.monotonic() > start_time + 90.:
+            if self.reactor.monotonic() > start_time + connect_timeout:
                 self._error("Unable to connect")
             try:
                 fd = os.open(filename, os.O_RDWR | os.O_NOCTTY)
@@ -179,15 +183,17 @@ class SerialReader:
                 self.reactor.pause(self.reactor.monotonic() + 5.)
                 continue
             serial_dev = os.fdopen(fd, 'rb+', 0)
-            ret = self._start_session(serial_dev)
+            ret = self._start_session(serial_dev,
+                                      identify_timeout=identify_timeout)
             if ret:
                 break
-    def connect_uart(self, serialport, baud, rts=True):
+    def connect_uart(self, serialport, baud, rts=True, connect_timeout=90.,
+                     identify_timeout=5.):
         # Initial connection
         logging.info("%sStarting serial connect", self.warn_prefix)
         start_time = self.reactor.monotonic()
         while 1:
-            if self.reactor.monotonic() > start_time + 90.:
+            if self.reactor.monotonic() > start_time + connect_timeout:
                 self._error("Unable to connect")
             try:
                 serial_dev = serial.Serial(baudrate=baud, timeout=0,
@@ -201,7 +207,8 @@ class SerialReader:
                 self.reactor.pause(self.reactor.monotonic() + 5.)
                 continue
             stk500v2_leave(serial_dev, self.reactor)
-            ret = self._start_session(serial_dev)
+            ret = self._start_session(serial_dev,
+                                      identify_timeout=identify_timeout)
             if ret:
                 break
     def connect_file(self, debugoutput, dictionary, pace=False):

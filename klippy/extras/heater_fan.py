@@ -16,6 +16,7 @@ class PrinterHeaterFan:
         self.heater_temp = config.getfloat("heater_temp", 50.0)
         self.heaters = []
         self.fan = fan.Fan(config, default_shutdown_speed=1.)
+        self.fan.heater_names = self.heater_names
         self.fan_speed = config.getfloat("fan_speed", 1., minval=0., maxval=1.)
         self.last_speed = 0.
     def handle_ready(self):
@@ -29,7 +30,7 @@ class PrinterHeaterFan:
         speed = 0.
         for heater in self.heaters:
             current_temp, target_temp = heater.get_temp(eventtime)
-            if target_temp or current_temp > self.heater_temp:
+            if current_temp > self.heater_temp:
                 speed = self.fan_speed
         if speed != self.last_speed:
             self.last_speed = speed
